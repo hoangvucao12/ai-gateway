@@ -1,0 +1,3331 @@
+openapi: "3.1.0"
+info:
+  title: "Rouca · API pilot BYOK"
+  version: "0.1.0-design"
+  description: >-
+    Đề xuất contract cho modular monolith một instance. Quyền dựa trên phiên owner hoặc virtual key; tenant
+    không nhận từ request. Mọi lookup/cache, phép ghi và mỗi dispatch phải kiểm tra tenant, quyền và trạng thái
+    hiện hành. Callback OAuth là redirect qua trình duyệt. Phản hồi quản trị không chứa credential trừ secret
+    cấp virtual key lần đầu. Không log body inference, code OAuth, token, header nhạy cảm. Chỉ công bố ma trận
+    client/version/model sau contract test OD-07. Body limit, deadline và lớp lỗi retry chờ duyệt. Trần hủy
+    do revoke là 5 giây.
+    Các mốc khác còn mở ở requirements và open-decisions.
+servers:
+  - url: "/"
+    description: "Cùng origin HTTPS với Rouca. Gốc quản trị /api, tương thích client /v1."
+tags:
+  - name: "Danh tính"
+    description: "GitHub, phiên, khôi phục owner và đóng tài khoản."
+  - name: "Quyền pilot"
+    description: "Hạn mức key và connection tại thời điểm kiểm tra."
+  - name: "Connection"
+    description: "Provider, cảnh báo và vòng đời credential upstream."
+  - name: "Định tuyến"
+    description: "Catalog, alias và định tuyến trong một tenant."
+  - name: "Virtual key"
+    description: "Cấp một lần, quản lý quyền và thu hồi."
+  - name: "Usage"
+    description: "Metadata request và attempt, thống kê và mốc xóa."
+  - name: "Inference"
+    description: "Catalog cho client và ba giao diện inference."
+  - name: "Vận hành"
+    description: "Probe liveness/readiness ở mạng vận hành."
+security:
+  - OwnerSession: []
+paths:
+  /api/auth/github/start:
+    get:
+      tags: ["Danh tính"]
+      operationId: "startGitHub"
+      summary: "Bắt đầu đăng nhập GitHub"
+      description: "Trình duyệt điều hướng tới GitHub. Mỗi lần gọi tạo state mới và PKCE. Chỉ server chọn redirect URI."
+      x-requirements: ["FR-001"]
+      security: []
+      responses:
+        "302":
+          description: "Đến trang cấp quyền GitHub."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+            Location: {"$ref": "#/components/headers/Location"}
+            Set-Cookie: {"$ref": "#/components/headers/FlowCookie"}
+        "429": {"$ref": "#/components/responses/Limited"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/auth/github/callback:
+    get:
+      tags: ["Danh tính"]
+      operationId: "finishGitHub"
+      summary: "Nhận callback đăng nhập GitHub"
+      description: >-
+        Điều hướng trình duyệt. Kiểm tra state, cookie khởi tạo và PKCE, đổi code phía server. Tạo tenant/owner
+        và giữ suất pilot nguyên tử chỉ khi tuổi tài khoản > 30 ngày, primary email verified và còn chỗ. Đăng
+        nhập lại dùng cùng tenant. State dùng một lần; replay không cấp phiên mới.
+      x-requirements: ["FR-001", "FR-003", "FR-011"]
+      security: []
+      parameters:
+        - {"$ref": "#/components/parameters/State"}
+        - {"$ref": "#/components/parameters/Code"}
+        - {"$ref": "#/components/parameters/OAuthError"}
+      responses:
+        "303":
+          description: "Đến trang quản trị cố định với phiên mới."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+            Location: {"$ref": "#/components/headers/Location"}
+            Set-Cookie: {"$ref": "#/components/headers/Cookie"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "409": {"$ref": "#/components/responses/Conflict"}
+        "429": {"$ref": "#/components/responses/Limited"}
+        "502": {"$ref": "#/components/responses/Upstream"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/auth/recovery/request:
+    post:
+      tags: ["Danh tính"]
+      operationId: "requestRecovery"
+      summary: "Yêu cầu bằng chứng khôi phục"
+      description: >-
+        Kiểm tra Origin cùng site và rate limit trước gửi. So tra email với địa chỉ đã lưu lúc đăng ký. Nếu
+        khớp, chỉ gửi tới inbox đã lưu. Hai trường hợp tồn tại/không tồn tại có cùng trạng thái và body. Có thể
+        gộp yêu cầu lặp.
+      x-requirements: ["FR-002"]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/RecoveryRequest"}
+      responses:
+        "202":
+          description: "Đã nhận yêu cầu; phản hồi chung."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "429": {"$ref": "#/components/responses/Limited"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/auth/recovery/confirm:
+    post:
+      tags: ["Danh tính"]
+      operationId: "confirmRecovery"
+      summary: "Dùng bằng chứng một lần để khôi phục owner"
+      description: >-
+        Trình duyệt cùng origin POST bằng chứng từ inbox. Consume và thay thế mọi phiên atomically. Yêu cầu lặp,
+        hết hạn, sai hoặc tenant đã đóng đều nhận lỗi chung. Xác nhận thành công sau khi hiệu lực bắt buộc và
+        marker độc lập đều bền. Nếu đã tiêu thụ proof nhưng journal chưa xong, trả 503 journal_pending, không
+        cấp phiên và không cho dùng lại proof. Sau khi đối soát xong, owner xin link mới.
+      x-requirements: ["FR-002", "FR-003"]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/RecoveryProof"}
+      responses:
+        "200":
+          description: "Đã cấp phiên mới."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+            Set-Cookie: {"$ref": "#/components/headers/Cookie"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/OwnerSessionCreated"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "429": {"$ref": "#/components/responses/Limited"}
+        "503": {"$ref": "#/components/responses/PendingBarrier"}
+  /api/session:
+    get:
+      tags: ["Danh tính"]
+      operationId: "getSession"
+      summary: "Xem phiên và lấy CSRF token"
+      description: >-
+        Chỉ owner của phiên. Web gửi token trong X-CSRF-Token khi ghi, ngoài kiểm tra Origin. Trả Cache-Control:
+        no-store. Token CSRF không đặt trong URL.
+      x-requirements: ["FR-002", "FR-003"]
+      security:
+        - OwnerSession: []
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Session"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/session/revoke-all:
+    post:
+      tags: ["Danh tính"]
+      operationId: "revokeSessions"
+      summary: "Thu hồi toàn bộ phiên owner"
+      description: >-
+        Tăng phiên bản phiên ở server. Sau commit kể cả phiên hiện tại bị chặn; retry bằng phiên cũ nhận 401.
+        Virtual key có vòng đời riêng. Xác nhận thành công sau khi hiệu lực bắt buộc và marker độc lập đều bền;
+        lỗi giữa chừng giữ intent để worker xử lý tiếp.
+      x-requirements: ["FR-002", "FR-003"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      responses:
+        "204":
+          description: "Đã thu hồi phiên."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Set-Cookie: {"$ref": "#/components/headers/ClearCookie"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "503": {"$ref": "#/components/responses/PendingBarrier"}
+  /api/account/close:
+    post:
+      tags: ["Danh tính"]
+      operationId: "closeAccount"
+      summary: "Xác nhận đóng tenant cá nhân"
+      description: >-
+        Khóa tenant, thu hồi key/phiên, hủy stream và dừng refresh. Xóa credential khỏi kho hoạt động ngay. Lỗi
+        xóa giữ khóa, trả 503 và ops xử lý tiếp. 202 chỉ sau khi bước xóa credential đạt; xóa usage tiếp tục
+        nền. Retry bằng phiên cũ nhận 401. Cơ chế xác nhận và SLA còn mở. Xác nhận thành công sau khi hiệu lực
+        bắt buộc và marker độc lập đều bền; lỗi giữa chừng giữ intent để worker xử lý tiếp.
+      x-requirements: ["FR-002", "FR-003", "FR-012", "FR-013", "FR-015"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      parameters:
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/CloseAccount"}
+      responses:
+        "202":
+          description: "Đã ngắt quyền và xóa credential hoạt động. Còn xử lý usage."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+            Set-Cookie: {"$ref": "#/components/headers/ClearCookie"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/CloseReceipt"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "409": {"$ref": "#/components/responses/Conflict"}
+        "503": {"$ref": "#/components/responses/PendingBarrier"}
+  /api/entitlements:
+    get:
+      tags: ["Quyền pilot"]
+      operationId: "getEntitlements"
+      summary: "Xem giới hạn và số tài nguyên đã dùng"
+      description: >-
+        Đếm connection pending/tested/active/cooldown và key active của tenant, kể cả đối tượng còn sống
+        đang review_required. Loại revoked. Số giới hạn cấu hình theo FR-011.
+      x-requirements: ["FR-003", "FR-011"]
+      security:
+        - OwnerSession: []
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Entitlements"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/providers:
+    get:
+      tags: ["Connection"]
+      operationId: "listProviders"
+      summary: "Xem provider và phương thức đang mở"
+      description: >-
+        Danh mục cấu hình server, trả trọn bộ. Mở pilot chỉ trả OpenAI, Anthropic và Gemini với authMethod
+        api_key. OAuth upstream có thể xuất hiện sau khi phương thức được duyệt và có cảnh báo.
+      x-requirements: ["FR-004", "FR-005"]
+      security:
+        - OwnerSession: []
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/ProviderOptions"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/connections:
+    get:
+      tags: ["Connection"]
+      operationId: "listConnections"
+      summary: "Liệt kê connection"
+      description: "Lọc tenant trước cursor, mới nhất trước; chỉ metadata."
+      x-requirements: ["FR-003", "FR-004"]
+      security:
+        - OwnerSession: []
+      parameters:
+        - {"$ref": "#/components/parameters/Cursor"}
+        - {"$ref": "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/ConnectionsPage"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+    post:
+      tags: ["Connection"]
+      operationId: "createConnection"
+      summary: "Tạo connection BYOK ở trạng thái pending"
+      description: >-
+        Kiểm tra phương thức đang mở, hạn mức và tenant trong giao dịch. Mã hóa API key bằng KMS và tạo
+        connection pending. Replay cùng ý định không chiếm suất mới. Pilot ngày đầu chỉ nhận API key của
+        OpenAI, Anthropic và Gemini.
+        Từ chối OAuth upstream và custom URL trước giữ suất hoặc gọi ngoài.
+      x-requirements: ["FR-003", "FR-004", "FR-005", "FR-011"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      parameters:
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/ConnectionCreate"}
+      responses:
+        "201":
+          description: "Tạo tài nguyên trong tenant."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Connection"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "409": {"$ref": "#/components/responses/Conflict"}
+        "422": {"$ref": "#/components/responses/Unsupported"}
+        "429": {"$ref": "#/components/responses/Limited"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/connections/{connectionId}:
+    get:
+      tags: ["Connection"]
+      operationId: "getConnection"
+      summary: "Đọc metadata connection"
+      description: "Không cung cấp credential, token hoặc header upstream."
+      x-requirements: ["FR-003", "FR-004"]
+      security:
+        - OwnerSession: []
+      parameters:
+        - {"$ref": "#/components/parameters/connectionId"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Connection"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/connections/{connectionId}/credential:
+    put:
+      tags: ["Connection"]
+      operationId: "replaceCredential"
+      summary: "Đặt phiên bản credential hoặc đích mới"
+      description: >-
+        Đối chiếu revision. Mã hóa candidate qua KMS, lưu URL/credential atomically. Bản mới phải test và
+        activate riêng; đề xuất giữ bản active hiện tại trong lúc test. Thất bại không thay đổi bản đang dùng.
+      x-requirements: ["FR-003", "FR-004", "FR-005"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      parameters:
+        - {"$ref": "#/components/parameters/connectionId"}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/CredentialReplace"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Connection"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "409": {"$ref": "#/components/responses/Conflict"}
+        "422": {"$ref": "#/components/responses/Unsupported"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/connections/{connectionId}/oauth/start:
+    post:
+      tags: ["Connection"]
+      operationId: "startUpstreamOAuth"
+      x-availability: "disabled-at-pilot-launch"
+      x-disabled-response: 403
+      summary: "Bắt đầu cấp quyền upstream"
+      description: >-
+        Pilot ngày đầu trả 403 trước mọi side effect. Khi được mở, owner xác nhận đúng phiên bản cảnh báo. Kiểm tra provider/method đã mở, revision và phiên; state gắn
+        flow, tenant, connection, revision và owner. PKCE khi provider hỗ trợ. Flow dùng một lần; replay cùng ý
+        định không phát lại URL sau khi đã consume (409).
+      x-requirements: ["FR-003", "FR-004"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      parameters:
+        - {"$ref": "#/components/parameters/connectionId"}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/OAuthStart"}
+      responses:
+        "200":
+          description: "URL cấp quyền ngắn hạn."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/AuthorizeUrl"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "409": {"$ref": "#/components/responses/Conflict"}
+        "422": {"$ref": "#/components/responses/Unsupported"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/auth/upstream/callback:
+    get:
+      tags: ["Connection"]
+      operationId: "finishUpstreamOAuth"
+      x-availability: "disabled-at-pilot-launch"
+      x-disabled-response: 403
+      summary: "Nhận callback OAuth upstream"
+      description: >-
+        Pilot ngày đầu trả 403 trước mọi side effect. Khi được mở, trình duyệt mang cookie cùng phiên owner. State và issuer/provider phải khớp flow, revision hiện hành,
+        tenant active và connection chưa revoke. Consume một lần, mã hóa credential mới qua KMS, cần test trước
+        activate. Từ chối callback lỗi/cũ. Đây là OAuth redirect, không phải webhook.
+      x-requirements: ["FR-003", "FR-004"]
+      security:
+        - OwnerSession: []
+      parameters:
+        - {"$ref": "#/components/parameters/State"}
+        - {"$ref": "#/components/parameters/Code"}
+        - {"$ref": "#/components/parameters/OAuthError"}
+      responses:
+        "303":
+          description: "Trở lại trang quản trị connection cố định."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+            Location: {"$ref": "#/components/headers/Location"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "409": {"$ref": "#/components/responses/Conflict"}
+        "502": {"$ref": "#/components/responses/Upstream"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/connections/{connectionId}/test:
+    post:
+      tags: ["Connection"]
+      operationId: "testConnection"
+      summary: "Test phiên bản cấu hình hiện tại"
+      description: >-
+        Không tạo usage inference. Kiểm tra đích hiện tại tại lúc kết nối và trước mọi redirect, chặn
+        private/loopback/metadata kể cả DNS đổi. Chỉ đánh dấu tested nếu revision, tenant và quyền chưa đổi khi
+        test xong. Replay trả kết quả cùng lần test.
+      x-requirements: ["FR-003", "FR-004", "FR-005", "FR-010"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      parameters:
+        - {"$ref": "#/components/parameters/connectionId"}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/Revision"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Connection"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "409": {"$ref": "#/components/responses/Conflict"}
+        "422": {"$ref": "#/components/responses/Unsupported"}
+        "429": {"$ref": "#/components/responses/Limited"}
+        "502": {"$ref": "#/components/responses/Upstream"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+        "504": {"$ref": "#/components/responses/Timeout"}
+  /api/connections/{connectionId}/activate:
+    post:
+      tags: ["Connection"]
+      operationId: "activateConnection"
+      summary: "Kích hoạt phiên bản đã test"
+      description: "Chỉ phiên bản đã test đúng URL/credential được activate. Đổi activeRevision nguyên tử, tác vụ cũ không ghi đè."
+      x-requirements: ["FR-003", "FR-004", "FR-005"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      parameters:
+        - {"$ref": "#/components/parameters/connectionId"}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/Revision"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Connection"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "409": {"$ref": "#/components/responses/Conflict"}
+        "422": {"$ref": "#/components/responses/Unsupported"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/connections/{connectionId}/revoke:
+    post:
+      tags: ["Connection"]
+      operationId: "revokeConnection"
+      summary: "Thu hồi connection"
+      description: >-
+        Từ chối dispatch mới và bỏ kết quả callback/test/refresh đã lỗi thời; lặp lại giữ revoked. Xác nhận
+        thành công sau khi hiệu lực bắt buộc và marker độc lập đều bền; lỗi giữa chừng giữ intent để worker xử
+        lý tiếp.
+      x-requirements: ["FR-003", "FR-004", "FR-009"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      parameters:
+        - {"$ref": "#/components/parameters/connectionId"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Connection"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "503": {"$ref": "#/components/responses/PendingBarrier"}
+  /api/aliases:
+    get:
+      tags: ["Định tuyến"]
+      operationId: "listAliases"
+      summary: "Liệt kê alias"
+      description: "Chỉ alias tenant hiện tại, theo tên và ID."
+      x-requirements: ["FR-003", "FR-007", "FR-009"]
+      security:
+        - OwnerSession: []
+      parameters:
+        - {"$ref": "#/components/parameters/Cursor"}
+        - {"$ref": "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/AliasesPage"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+    post:
+      tags: ["Định tuyến"]
+      operationId: "createAlias"
+      summary: "Tạo alias và danh sách đích có thứ tự"
+      description: >-
+        Từ chối tên đụng model/alias trong tenant, tham chiếu chéo tenant hoặc không tương thích. Fallback chéo
+        chỉ Chat OpenAI ↔ Gemini khi owner bật. Lưu toàn bộ cấu hình nguyên tử.
+      x-requirements: ["FR-003", "FR-007", "FR-009"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      parameters:
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/AliasConfig"}
+      responses:
+        "201":
+          description: "Tạo tài nguyên trong tenant."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Alias"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "409": {"$ref": "#/components/responses/Conflict"}
+        "422": {"$ref": "#/components/responses/Unsupported"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/aliases/{aliasId}:
+    get:
+      tags: ["Định tuyến"]
+      operationId: "getAlias"
+      summary: "Đọc alias và đích đã cấu hình"
+      description: "Chỉ owner cùng tenant."
+      x-requirements: ["FR-003", "FR-007"]
+      security:
+        - OwnerSession: []
+      parameters:
+        - {"$ref": "#/components/parameters/aliasId"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Alias"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+    put:
+      tags: ["Định tuyến"]
+      operationId: "replaceAlias"
+      summary: "Thay cấu hình alias"
+      description: >-
+        Kiểm tra revision và kiểm tra lại toàn bộ đích theo chính sách lúc tạo. Cập nhật cache/policy nhất quán cho
+        lần dispatch tiếp theo. Thay toàn bộ cấu hình bằng PUT; thiếu hoặc trùng tên không trả kết quả từng
+        phần, revision cũ trả 409 stale_revision. Khi thu hẹp hoặc thay đích làm mất đường đã có, ghi
+        min_policy_version cho alias trước khi trả thành công. Với alias review_required, owner phải gửi
+        lại đầy đủ cấu hình hợp lệ. Server ghi policy version cao hơn floor rồi mới bỏ khóa.
+      x-requirements: ["FR-003", "FR-007", "FR-009"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      parameters:
+        - {"$ref": "#/components/parameters/aliasId"}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/AliasUpdate"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Alias"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "409": {"$ref": "#/components/responses/Conflict"}
+        "422": {"$ref": "#/components/responses/Unsupported"}
+        "503": {"$ref": "#/components/responses/PendingBarrier"}
+    delete:
+      tags: ["Định tuyến"]
+      operationId: "deleteAlias"
+      summary: "Xóa alias"
+      description: >-
+        Kiểm tra revision trong tenant. Rút quyền tham chiếu alias đã xóa ở mọi allowlist trước dispatch mới.
+        Ghi min_policy_version cho alias trước khi xác nhận xóa. Nếu restore còn alias cũ dưới floor,
+        alias cần owner xác nhận lại cấu hình hoặc xóa bằng revision hiện hành. Grant không chuyển sang alias
+        mới trùng tên. Nếu mất grant cuối, giữ key active với allowlist rỗng. Gọi sau khi đã xóa có thể trả 404.
+      x-requirements: ["FR-003", "FR-007"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      parameters:
+        - {"$ref": "#/components/parameters/aliasId"}
+        - {"$ref": "#/components/parameters/Revision"}
+      responses:
+        "204":
+          description: "Hoàn tất, không có body."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "409": {"$ref": "#/components/responses/Conflict"}
+        "503": {"$ref": "#/components/responses/PendingBarrier"}
+  /api/keys:
+    get:
+      tags: ["Virtual key"]
+      operationId: "listKeys"
+      summary: "Liệt kê virtual key đã che"
+      description: "Trả metadata theo createdAt và ID, không trả raw key."
+      x-requirements: ["FR-003", "FR-006"]
+      security:
+        - OwnerSession: []
+      parameters:
+        - {"$ref": "#/components/parameters/Cursor"}
+        - {"$ref": "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/KeysPage"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+    post:
+      tags: ["Virtual key"]
+      operationId: "issueKey"
+      summary: "Cấp virtual key một lần"
+      description: >-
+        Kiểm tra hạn mức và allowlist nguyên tử. Chỉ lưu hash, metadata và kết quả cấp đã đánh dấu. Lần đầu 201
+        có secret. Replay cùng idempotency key và cùng input sau khi cấp nhận 409 key_already_issued với
+        keyId, maskedKey. Owner dùng đúng ID để revoke rồi cấp mới. Replay không trả raw secret hoặc tạo key.
+        Cùng idempotency key với input khác trả idempotency_conflict và không có metadata của lần cấp.
+      x-requirements: ["FR-003", "FR-006", "FR-007", "FR-011"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      parameters:
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/KeyCreate"}
+      responses:
+        "201":
+          description: "Tạo tài nguyên trong tenant."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/IssuedKey"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "409": {"$ref": "#/components/responses/IssueKeyConflict"}
+        "422": {"$ref": "#/components/responses/Unsupported"}
+        "429": {"$ref": "#/components/responses/Limited"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/keys/{keyId}:
+    get:
+      tags: ["Virtual key"]
+      operationId: "getKey"
+      summary: "Đọc key đã che và allowlist"
+      description: "Kiểm tra quyền tenant; không tái hiển thị secret."
+      x-requirements: ["FR-003", "FR-006", "FR-007"]
+      security:
+        - OwnerSession: []
+      parameters:
+        - {"$ref": "#/components/parameters/keyId"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Key"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+    put:
+      tags: ["Virtual key"]
+      operationId: "replaceKeyPolicy"
+      summary: "Thay toàn bộ allowlist"
+      description: >-
+        Đối chiếu revision. Kiểm tra mọi model/alias và giao diện, không cho sửa key revoked. Catalog và
+        inference thấy cùng một phiên bản quyền. Nếu bỏ bớt cặp model/giao diện, ghi min_policy_version cho
+        key trước khi trả thành công. Key review_required cần owner gửi lại toàn bộ allowlist qua PUT.
+        Server ghi policy version cao hơn floor rồi mới bỏ khóa.
+      x-requirements: ["FR-003", "FR-006", "FR-007"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      parameters:
+        - {"$ref": "#/components/parameters/keyId"}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/KeyUpdate"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Key"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "409": {"$ref": "#/components/responses/Conflict"}
+        "422": {"$ref": "#/components/responses/Unsupported"}
+        "503": {"$ref": "#/components/responses/PendingBarrier"}
+  /api/keys/{keyId}/revoke:
+    post:
+      tags: ["Virtual key"]
+      operationId: "revokeKey"
+      summary: "Thu hồi key, hủy stream đang chạy"
+      description: >-
+        Chặn dispatch mới trước upstream. Dừng chuyển tiếp các stream đang chạy của riêng key, yêu cầu hủy
+        upstream trong tối đa 5 giây từ khi server nhận revoke hợp lệ, rồi ghi cancelled khi còn quyền ghi usage.
+        Revoke lặp giữ cùng kết quả. Xác nhận thành công sau khi hiệu lực bắt buộc và
+        marker độc lập đều bền; lỗi giữa chừng giữ intent để worker xử lý tiếp.
+      x-requirements: ["FR-003", "FR-006", "FR-008", "FR-010"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      parameters:
+        - {"$ref": "#/components/parameters/keyId"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Key"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "503": {"$ref": "#/components/responses/PendingBarrier"}
+  /api/catalog:
+    get:
+      tags: ["Định tuyến"]
+      operationId: "getDashboardCatalog"
+      summary: "Xem catalog và quyền hiệu lực của key"
+      description: >-
+        Không có keyId trả model/alias tenant được phép cấu hình. Có keyId thì dùng cùng policy với GET
+        /v1/models và dispatch, kể cả khi cache hit. Thứ tự theo model ID.
+      x-requirements: ["FR-003", "FR-006", "FR-007"]
+      security:
+        - OwnerSession: []
+      parameters:
+        - name: "keyId"
+          in: "query"
+          description: "Lọc theo keyId trong tenant hiện hành."
+          required: false
+          schema:
+            type: "string"
+            format: "uuid"
+        - {"$ref": "#/components/parameters/Interface"}
+        - {"$ref": "#/components/parameters/Cursor"}
+        - {"$ref": "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/CatalogPage"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/usage/requests:
+    get:
+      tags: ["Usage"]
+      operationId: "listUsageRequests"
+      summary: "Xem lịch sử request"
+      description: >-
+        Giới hạn 90 ngày. Lọc tenant trước filter và cursor; provider/model khớp bất kỳ attempt tương ứng. Mỗi
+        request xuất hiện một dòng, sắp theo thời gian/ID giảm dần.
+      x-requirements: ["FR-003", "FR-010", "FR-012"]
+      security:
+        - OwnerSession: []
+      parameters:
+        - {"$ref": "#/components/parameters/From"}
+        - {"$ref": "#/components/parameters/To"}
+        - name: "provider"
+          in: "query"
+          description: "Lọc theo provider trong tenant hiện hành."
+          required: false
+          schema: {"$ref": "#/components/schemas/Provider"}
+        - name: "model"
+          in: "query"
+          description: "Lọc theo model trong tenant hiện hành."
+          required: false
+          schema:
+            type: "string"
+            minLength: 1
+            maxLength: 128
+        - name: "keyId"
+          in: "query"
+          description: "Lọc theo keyId trong tenant hiện hành."
+          required: false
+          schema:
+            type: "string"
+            format: "uuid"
+        - {"$ref": "#/components/parameters/Interface"}
+        - {"$ref": "#/components/parameters/Cursor"}
+        - {"$ref": "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/UsagePage"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/usage/requests/{requestId}:
+    get:
+      tags: ["Usage"]
+      operationId: "getUsageRequest"
+      summary: "Tra request ID và từng attempt"
+      description: >-
+        Một kết quả logic và các ý định gửi theo sequence. Tách not_sent, dispatch đã xác nhận và
+        dispatch_unknown. Token ghi nguồn từng chiều; trả chi phí theo currency. Chỉ metadata đã lọc.
+      x-requirements: ["FR-003", "FR-008", "FR-009", "FR-010", "FR-012"]
+      security:
+        - OwnerSession: []
+      parameters:
+        - {"$ref": "#/components/parameters/requestId"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/RequestDetail"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/usage/summary:
+    get:
+      tags: ["Usage"]
+      operationId: "summarizeUsage"
+      summary: "Tổng hợp theo thời gian, provider hoặc model"
+      description: >-
+        Lọc tenant và cửa sổ giữ trước tổng hợp; ngày theo UTC, nhóm theo bucket có thứ tự ổn định. Đếm request
+        riêng biệt trong mỗi nhóm và attempt đã dispatch. Không cộng trùng retry vào tổng request logic. Tách
+        token exact/estimated/thiếu theo chiều và tổng chi phí ước tính theo mã tiền.
+      x-requirements: ["FR-003", "FR-010", "FR-012"]
+      security:
+        - OwnerSession: []
+      parameters:
+        - {"$ref": "#/components/parameters/From"}
+        - {"$ref": "#/components/parameters/To"}
+        - name: "provider"
+          in: "query"
+          description: "Lọc theo provider trong tenant hiện hành."
+          required: false
+          schema: {"$ref": "#/components/schemas/Provider"}
+        - name: "model"
+          in: "query"
+          description: "Lọc theo model trong tenant hiện hành."
+          required: false
+          schema:
+            type: "string"
+            minLength: 1
+            maxLength: 128
+        - name: "keyId"
+          in: "query"
+          description: "Lọc theo keyId trong tenant hiện hành."
+          required: false
+          schema:
+            type: "string"
+            format: "uuid"
+        - {"$ref": "#/components/parameters/Interface"}
+        - name: "groupBy"
+          in: "query"
+          description: "Một chiều nhóm cho mỗi truy vấn."
+          required: false
+          schema:
+            type: "string"
+            enum: ["day", "provider", "model"]
+            default: "day"
+        - {"$ref": "#/components/parameters/Cursor"}
+        - {"$ref": "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/SummaryPage"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /api/usage/deletions:
+    post:
+      tags: ["Usage"]
+      operationId: "deleteUsage"
+      summary: "Yêu cầu xóa usage tới mốc tiếp nhận"
+      description: >-
+        Server tạo cutoff cố định theo thời điểm nhận và tombstone cùng giao dịch, kèm thế hệ admission dưới
+        cùng khóa, kiểm tra khi đọc, xử lý lại và restore. Giữ nguyên quyền/kết nối hiện hành. Replay trả cùng
+        ID và cutoff. Phạm vi tới cutoff là đề xuất FR-012. Xác nhận thành công sau khi hiệu lực bắt buộc và
+        marker độc lập đều bền. Request đã nhận có thể kết thúc hoặc fallback theo policy hiện hành. Không
+        ghi usage cũ vào kho, thống kê, log usage hoặc spool. Lỗi giữa chừng giữ intent để worker xử lý tiếp.
+      x-requirements: ["FR-003", "FR-010", "FR-012", "FR-015"]
+      security:
+        - OwnerSession: []
+          CsrfToken: []
+      parameters:
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+      responses:
+        "202":
+          description: "Đã nhận xóa, theo dõi bằng ID."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Deletion"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "409": {"$ref": "#/components/responses/Conflict"}
+        "503": {"$ref": "#/components/responses/PendingBarrier"}
+  /api/usage/deletions/{deletionId}:
+    get:
+      tags: ["Usage"]
+      operationId: "getUsageDeletion"
+      summary: "Xem tiến độ xóa usage"
+      description: "Chỉ owner của yêu cầu xóa, không trả dữ liệu đã xóa."
+      x-requirements: ["FR-003", "FR-012"]
+      security:
+        - OwnerSession: []
+      parameters:
+        - {"$ref": "#/components/parameters/deletionId"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Deletion"}
+        "400": {"$ref": "#/components/responses/Invalid"}
+        "401": {"$ref": "#/components/responses/Unauthorized"}
+        "403": {"$ref": "#/components/responses/Forbidden"}
+        "404": {"$ref": "#/components/responses/NotFound"}
+        "503": {"$ref": "#/components/responses/Unavailable"}
+  /v1/models:
+    get:
+      tags: ["Inference"]
+      operationId: "listModels"
+      summary: "Liệt kê model/alias dành cho virtual key"
+      description: >-
+        Đề xuất envelope OpenAI list cho catalog nhỏ của pilot, không phân trang. Chấp nhận đúng một họ
+        credential; từ chối khi gửi cả hai. Lọc key/tenant trước cache và giao diện trước trả kết quả. Khi bỏ
+        interface, hợp của quyền Chat/Messages/Responses chỉ mô tả khả năng nhìn thấy. Không tạo usage
+        inference. Key review_required không được list hoặc dispatch. Alias review_required bị loại khỏi
+        catalog client và định tuyến. Query interface không mở rộng quyền của key.
+      x-requirements: ["FR-003", "FR-006", "FR-007", "FR-010"]
+      security:
+        - VirtualBearer: []
+        - VirtualMessagesKey: []
+      parameters:
+        - {"$ref": "#/components/parameters/Interface"}
+      responses:
+        "200":
+          description: "Kết quả trong tenant hiện hành."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/PublicModels"}
+        "400": {"$ref": "#/components/responses/OpenAIInvalid"}
+        "401": {"$ref": "#/components/responses/OpenAIUnauthorized"}
+        "403": {"$ref": "#/components/responses/OpenAIForbidden"}
+        "429": {"$ref": "#/components/responses/OpenAILimited"}
+        "503": {"$ref": "#/components/responses/OpenAIUnavailable"}
+  /v1/chat/completions:
+    post:
+      tags: ["Inference"]
+      operationId: "completeChat"
+      summary: "Gọi Chat Completions"
+      x-client-profile-evidence:
+        fixture: "../review/fixtures/r03-wire-shapes.json"
+        client: "OpenAI JS SDK 6.9.1"
+        localRequestSchema: "5/5 match"
+      description: >-
+        OpenAI SDK; BYOK OpenAI hoặc Gemini. Chỉ fallback chéo hai provider này khi alias opt-in và hai đích phù
+        hợp. Payload text/tools dưới đây là dự thảo OD-07. Khác capability đã bật trả 422 trước dispatch. Mỗi
+        HTTP POST là một request mới, kể cả khi body trùng; không hỗ trợ replay theo Idempotency-Key. Trước mỗi
+        attempt kiểm tra key, policy, đích và deadline. Buffer event mở đầu có giới hạn. Chỉ retry hoặc
+        fallback nếu đủ policy trước byte nội dung/tool delta đầu tiên. Revoke hoặc client ngắt thì dừng
+        forward, yêu cầu hủy upstream và ghi cancelled nếu usage chưa bị xóa. Lỗi sau khi gửi header
+        không đổi HTTP status.
+      x-requirements: ["FR-003", "FR-005", "FR-006", "FR-007", "FR-008", "FR-009", "FR-010", "FR-011"]
+      security:
+        - VirtualBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/ChatRequest"}
+      responses:
+        "200":
+          description: "stream=false (mặc định) trả JSON. stream=true trả SSE. X-Request-Id dùng tra usage."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/ChatResponse"}
+            text/event-stream:
+              schema:
+                type: "string"
+                description: >-
+                  Chat dùng các dòng data chứa chat.completion.chunk. Nếu stream_options.include_usage được hỗ
+                  trợ và yêu cầu, chunk usage trước data: [DONE]. Sau lỗi giữa luồng không phát [DONE] giả thành
+                  công.
+              examples:
+                fragment:
+                  summary: "Trích một frame của luồng đề xuất"
+                  value: "data: [DONE]\n\n"
+        "400": {"$ref": "#/components/responses/OpenAIInvalid"}
+        "401": {"$ref": "#/components/responses/OpenAIUnauthorized"}
+        "403": {"$ref": "#/components/responses/OpenAIForbidden"}
+        "404": {"$ref": "#/components/responses/OpenAINotFound"}
+        "413": {"$ref": "#/components/responses/OpenAIBodyTooLarge"}
+        "422": {"$ref": "#/components/responses/OpenAIUnsupported"}
+        "429": {"$ref": "#/components/responses/OpenAILimited"}
+        "502": {"$ref": "#/components/responses/OpenAIUpstream"}
+        "503": {"$ref": "#/components/responses/OpenAIUnavailable"}
+        "504": {"$ref": "#/components/responses/OpenAITimeout"}
+  /v1/messages:
+    post:
+      tags: ["Inference"]
+      operationId: "createMessage"
+      summary: "Gọi Messages"
+      x-client-profile-evidence:
+        fixture: "../review/fixtures/r03-wire-shapes.json"
+        client: "Claude Code 2.1.325"
+        localRequestSchema: "0/4 match"
+        observedExtraBodyFields: [metadata, thinking, context_management, output_config]
+      description: >-
+        Claude Code; BYOK Anthropic. Luôn giữ provider. Kiểm tra anthropic-version trước dispatch. Payload
+        text/tools dưới đây là dự thảo OD-07. Khác capability đã bật trả 422 trước dispatch. Mỗi HTTP POST là
+        một request mới, kể cả khi body trùng; không hỗ trợ replay theo Idempotency-Key. Trước mỗi attempt kiểm
+        tra key, policy, đích và deadline. Buffer event mở đầu có giới hạn. Sau byte nội dung/tool delta đầu tiên, kết thúc luồng khi lỗi và không thử lại.
+        Revoke/client ngắt dừng forward, yêu cầu hủy upstream và ghi cancelled. Lỗi sau khi gửi header không đổi
+        HTTP status.
+      x-requirements: ["FR-003", "FR-005", "FR-006", "FR-007", "FR-008", "FR-009", "FR-010", "FR-011"]
+      security:
+        - VirtualMessagesKey: []
+      parameters:
+        - {"$ref": "#/components/parameters/Version"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/MessagesRequest"}
+      responses:
+        "200":
+          description: "stream=false (mặc định) trả JSON. stream=true trả SSE. X-Request-Id dùng tra usage."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/MessagesResponse"}
+            text/event-stream:
+              schema:
+                type: "string"
+                description: >-
+                  message_start, content_block_start/delta/stop, message_delta có stop_reason/usage, rồi
+                  message_stop. Lỗi sau mở luồng dùng event error nếu còn gửi được. Không phát message_stop như
+                  thành công khi hủy.
+              examples:
+                fragment:
+                  summary: "Trích một frame của luồng đề xuất"
+                  value: "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        "400": {"$ref": "#/components/responses/AnthropicInvalid"}
+        "401": {"$ref": "#/components/responses/AnthropicUnauthorized"}
+        "403": {"$ref": "#/components/responses/AnthropicForbidden"}
+        "404": {"$ref": "#/components/responses/AnthropicNotFound"}
+        "413": {"$ref": "#/components/responses/AnthropicBodyTooLarge"}
+        "422": {"$ref": "#/components/responses/AnthropicUnsupported"}
+        "429": {"$ref": "#/components/responses/AnthropicLimited"}
+        "502": {"$ref": "#/components/responses/AnthropicUpstream"}
+        "503": {"$ref": "#/components/responses/AnthropicUnavailable"}
+        "504": {"$ref": "#/components/responses/AnthropicTimeout"}
+  /v1/responses:
+    post:
+      tags: ["Inference"]
+      operationId: "createResponse"
+      summary: "Gọi Responses"
+      x-client-profile-evidence:
+        fixture: "../review/fixtures/r03-wire-shapes.json"
+        client: "Codex CLI 0.172.0"
+        localRequestSchema: "0/4 match"
+        observedExtraBodyFields: [client_metadata, include, parallel_tool_calls, prompt_cache_key, reasoning]
+      description: >-
+        Codex CLI; BYOK OpenAI. Luôn giữ provider. Đối chiếu trường CLI thực tế theo version/model. Payload
+        text/tools dưới đây là dự thảo OD-07. Khác capability đã bật trả 422 trước dispatch. Mỗi HTTP POST là
+        một request mới, kể cả khi body trùng; không hỗ trợ replay theo Idempotency-Key. Trước mỗi attempt kiểm
+        tra key, policy, đích và deadline. Buffer event mở đầu có giới hạn. Sau byte nội dung/tool delta đầu tiên, kết thúc luồng khi lỗi và không thử lại.
+        Revoke/client ngắt dừng forward, yêu cầu hủy upstream và ghi cancelled. Lỗi sau khi gửi header không đổi
+        HTTP status.
+      x-requirements: ["FR-003", "FR-005", "FR-006", "FR-007", "FR-008", "FR-009", "FR-010", "FR-011"]
+      security:
+        - VirtualBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/ResponsesRequest"}
+      responses:
+        "200":
+          description: "stream=false (mặc định) trả JSON. stream=true trả SSE. X-Request-Id dùng tra usage."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/ResponsesResponse"}
+            text/event-stream:
+              schema:
+                type: "string"
+                description: >-
+                  response.created, các event output_item/content_part/delta theo nội dung, response.completed
+                  chứa response và usage khi có. Lỗi/incomplete dùng event tương ứng của profile hoặc đóng luồng
+                  nếu transport đã mất.
+              examples:
+                fragment:
+                  summary: "Trích một frame của luồng đề xuất"
+                  value: "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":3,\"item_id\":\"msg_demo\",\"output_index\":0,\"content_index\":0,\"delta\":\"Xin chào\",\"logprobs\":[]}\n\n"
+        "400": {"$ref": "#/components/responses/OpenAIInvalid"}
+        "401": {"$ref": "#/components/responses/OpenAIUnauthorized"}
+        "403": {"$ref": "#/components/responses/OpenAIForbidden"}
+        "404": {"$ref": "#/components/responses/OpenAINotFound"}
+        "413": {"$ref": "#/components/responses/OpenAIBodyTooLarge"}
+        "422": {"$ref": "#/components/responses/OpenAIUnsupported"}
+        "429": {"$ref": "#/components/responses/OpenAILimited"}
+        "502": {"$ref": "#/components/responses/OpenAIUpstream"}
+        "503": {"$ref": "#/components/responses/OpenAIUnavailable"}
+        "504": {"$ref": "#/components/responses/OpenAITimeout"}
+  /health/live:
+    get:
+      tags: ["Vận hành"]
+      operationId: "liveness"
+      summary: "Kiểm tra tiến trình sống"
+      description: "Probe nội bộ ở ingress/mạng vận hành. Đọc được khi DB chưa sẵn sàng. Không chứa cấu hình hay dữ liệu tenant."
+      x-requirements: ["FR-014"]
+      security: []
+      responses:
+        "200":
+          description: "Tiến trình đang chạy."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema:
+                type: "object"
+                additionalProperties: false
+                required: ["status"]
+                properties:
+                  status:
+                    type: "string"
+                    const: "live"
+  /health/ready:
+    get:
+      tags: ["Vận hành"]
+      operationId: "readiness"
+      summary: "Kiểm tra khả năng nhận traffic"
+      description: >-
+        Probe nội bộ. Chỉ 200 khi DB đạt và restore đã áp hết tombstone/revoke, kiểm chứng quyền KMS và các bất
+        biến. Chi tiết lý do dành cho ops; không để lộ endpoint DB/KMS. Backup/restore là job nội bộ.
+      x-requirements: ["FR-014", "FR-015"]
+      security: []
+      responses:
+        "200":
+          description: "Đủ điều kiện nhận traffic."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema:
+                type: "object"
+                additionalProperties: false
+                required: ["status"]
+                properties:
+                  status:
+                    type: "string"
+                    const: "ready"
+        "503":
+          description: "Còn điều kiện phục hồi hoặc dependency chưa đạt."
+          headers:
+            X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+            Cache-Control: {"$ref": "#/components/headers/NoStore"}
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/Unready"}
+components:
+  securitySchemes:
+    OwnerSession:
+      type: "apiKey"
+      in: "cookie"
+      name: "__Host-rouca_session"
+      description: "Phiên owner opaque, chỉ dùng web; server suy ra tenant. Secure, HttpOnly, SameSite=Lax."
+    CsrfToken:
+      type: "apiKey"
+      in: "header"
+      name: "X-CSRF-Token"
+      description: "Token nhận từ GET /api/session, so khớp với phiên và kiểm tra Origin."
+    VirtualBearer:
+      type: "http"
+      scheme: "bearer"
+      bearerFormat: "Rouca virtual key"
+      description: "Virtual key do owner cấp cho client. Không mang credential upstream."
+    VirtualMessagesKey:
+      type: "apiKey"
+      in: "header"
+      name: "x-api-key"
+      description: "Virtual key của Rouca cho giao diện Messages."
+  parameters:
+    Cursor:
+      name: "cursor"
+      in: "query"
+      description: "Cursor opaque ký, gắn tenant, filter, sort, trang, phạm vi key nếu áp dụng. Sai phạm vi hoặc hết hạn trả 400."
+      required: false
+      schema:
+        type: "string"
+        minLength: 1
+    Limit:
+      name: "limit"
+      in: "query"
+      description: "Cỡ trang đề xuất. Thứ tự ổn định có ID phân giải đồng hạng."
+      required: false
+      schema:
+        type: "integer"
+        minimum: 1
+        maximum: 100
+        default: 25
+    IdempotencyKey:
+      name: "Idempotency-Key"
+      in: "header"
+      description: >-
+        Đề xuất UUID cho một ý định. Dedupe theo actor/tenant, operation, đích và fingerprint input. Cùng key
+        nhưng khác input hoặc đang xử lý trả 409. Replay không lặp side effect. Thời hạn giữ cần duyệt. Không
+        lưu input/secret thô; fingerprint có dữ liệu bí mật dùng MAC với khóa riêng. Luôn xác minh lại quyền
+        trước replay.
+      required: true
+      schema:
+        type: "string"
+        format: "uuid"
+    Revision:
+      name: "revision"
+      in: "query"
+      description: "Phiên bản cần xóa. Trả 409 nếu đã thay đổi."
+      required: true
+      schema:
+        type: "integer"
+        minimum: 1
+    connectionId:
+      name: "connectionId"
+      in: "path"
+      description: "ID thuộc tenant đã xác thực."
+      required: true
+      schema:
+        type: "string"
+        format: "uuid"
+    aliasId:
+      name: "aliasId"
+      in: "path"
+      description: "ID thuộc tenant đã xác thực."
+      required: true
+      schema:
+        type: "string"
+        format: "uuid"
+    keyId:
+      name: "keyId"
+      in: "path"
+      description: "ID thuộc tenant đã xác thực."
+      required: true
+      schema:
+        type: "string"
+        format: "uuid"
+    requestId:
+      name: "requestId"
+      in: "path"
+      description: "ID thuộc tenant đã xác thực."
+      required: true
+      schema:
+        type: "string"
+        format: "uuid"
+    deletionId:
+      name: "deletionId"
+      in: "path"
+      description: "ID thuộc tenant đã xác thực."
+      required: true
+      schema:
+        type: "string"
+        format: "uuid"
+    Interface:
+      name: "interface"
+      in: "query"
+      description: "Lọc policy theo giao diện. Đề xuất khi bỏ qua trả hợp của các model được phép trên ít nhất một giao diện."
+      required: false
+      schema: {"$ref": "#/components/schemas/Interface"}
+    Version:
+      name: "anthropic-version"
+      in: "header"
+      description: "Phiên bản giao thức Anthropic do client gửi. Ma trận phiên bản cần kiểm chứng OD-07."
+      required: true
+      schema:
+        type: "string"
+        minLength: 1
+    State:
+      name: "state"
+      in: "query"
+      description: "State opaque một lần, phải khớp cookie/flow chưa hết hạn và đúng mục đích."
+      required: true
+      schema:
+        type: "string"
+        minLength: 1
+    Code:
+      name: "code"
+      in: "query"
+      description: "Authorization code từ provider khi thành công. Yêu cầu chính xác một trong code hoặc error."
+      required: false
+      schema:
+        type: "string"
+        minLength: 1
+    OAuthError:
+      name: "error"
+      in: "query"
+      description: "Mã từ chối OAuth. Không phản chiếu chi tiết provider."
+      required: false
+      schema:
+        type: "string"
+        minLength: 1
+    From:
+      name: "from"
+      in: "query"
+      description: "Mốc UTC/RFC3339 đầu khoảng (gồm)."
+      required: false
+      schema:
+        type: "string"
+        format: "date-time"
+    To:
+      name: "to"
+      in: "query"
+      description: "Mốc UTC/RFC3339 cuối khoảng (loại). Phải lớn hơn from nếu cùng có."
+      required: false
+      schema:
+        type: "string"
+        format: "date-time"
+  headers:
+    RequestId:
+      description: "UUID cấp tại ingress. Trả cả khi lỗi, dùng để tra cứu khi đã ghi usage."
+      schema:
+        type: "string"
+        format: "uuid"
+    NoStore:
+      schema:
+        type: "string"
+        const: "no-store"
+      description: "Không lưu cache HTTP."
+    Source:
+      schema:
+        type: "string"
+        enum: ["rouca", "upstream"]
+      description: "Nguồn từ chối giới hạn. Upstream có thể đã nhận attempt."
+    Cookie:
+      schema: {type: "string"}
+      description: >-
+        Cookie opaque __Host-rouca_session mới. Secure, HttpOnly, SameSite=Lax, Path=/, không Domain. Cookie cũ
+        hết hiệu lực.
+    ClearCookie:
+      schema: {type: "string"}
+      description: "Hết hạn cookie __Host-rouca_session với cùng path và Max-Age=0."
+    FlowCookie:
+      schema: {type: "string"}
+      description: "Cookie ngắn hạn Secure, HttpOnly, SameSite=Lax buộc state với trình duyệt khởi tạo."
+    Location:
+      schema:
+        type: "string"
+        format: "uri-reference"
+      description: "Chỉ redirect tới URL phía server đã cấu hình."
+  responses:
+    Invalid:
+      description: "Cú pháp, trường, cursor hoặc binding OAuth/bằng chứng không hợp lệ."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/Error"}
+      x-error-codes: ["invalid_request", "invalid_cursor", "invalid_oauth_flow", "invalid_recovery_proof"]
+    OpenAIInvalid:
+      description: "Cú pháp, trường, cursor hoặc binding OAuth/bằng chứng không hợp lệ."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/OpenAIError"}
+    AnthropicInvalid:
+      description: "Cú pháp, trường, cursor hoặc binding OAuth/bằng chứng không hợp lệ."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/MessagesError"}
+    Unauthorized:
+      description: "Thiếu, hết hạn hoặc thu hồi credential đầu vào."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/Error"}
+      x-error-codes: ["authentication_required", "credential_invalid"]
+    OpenAIUnauthorized:
+      description: "Thiếu, hết hạn hoặc thu hồi credential đầu vào."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/OpenAIError"}
+    AnthropicUnauthorized:
+      description: "Thiếu, hết hạn hoặc thu hồi credential đầu vào."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/MessagesError"}
+    Forbidden:
+      description: "Không đủ quyền, sai CSRF/Origin, không đủ điều kiện hoặc phương thức chưa mở."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/Error"}
+      x-error-codes: ["access_denied", "csrf_invalid", "registration_ineligible", "method_disabled"]
+    OpenAIForbidden:
+      description: "Không đủ quyền, sai CSRF/Origin, không đủ điều kiện hoặc phương thức chưa mở."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/OpenAIError"}
+    AnthropicForbidden:
+      description: "Không đủ quyền, sai CSRF/Origin, không đủ điều kiện hoặc phương thức chưa mở."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/MessagesError"}
+    NotFound:
+      description: "Không tìm thấy trong phạm vi. Đối tượng tenant khác nhận cùng kết quả như ID không tồn tại."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/Error"}
+      x-error-codes: ["not_found"]
+    OpenAINotFound:
+      description: "Không tìm thấy trong phạm vi. Đối tượng tenant khác nhận cùng kết quả như ID không tồn tại."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/OpenAIError"}
+    AnthropicNotFound:
+      description: "Không tìm thấy trong phạm vi. Đối tượng tenant khác nhận cùng kết quả như ID không tồn tại."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/MessagesError"}
+    Conflict:
+      description: "Xung đột phiên bản/trạng thái, idempotency hoặc kết quả chỉ hiển thị một lần đã được cấp."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/Error"}
+      x-error-codes: ["stale_revision", "alias_name_conflict", "invalid_state", "idempotency_conflict", "operation_in_progress"]
+    IssueKeyConflict:
+      description: "Replay cùng ý định đã cấp trả định danh key đã che. Xung đột khác dùng lỗi chuẩn."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - {"$ref": "#/components/schemas/KeyAlreadyIssued"}
+              - allOf:
+                  - {"$ref": "#/components/schemas/Error"}
+                  - properties:
+                      code:
+                        not: {const: "key_already_issued"}
+    OpenAIBodyTooLarge:
+      description: "Vượt body limit. Chặn trước dispatch."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/OpenAIError"}
+    AnthropicBodyTooLarge:
+      description: "Vượt body limit. Chặn trước dispatch."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/MessagesError"}
+    Unsupported:
+      description: "Payload/capability/đích hoặc cấu hình không được hỗ trợ."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/Error"}
+      x-error-codes: ["unsupported_capability", "invalid_route", "destination_denied"]
+    OpenAIUnsupported:
+      description: "Payload/capability/đích hoặc cấu hình không được hỗ trợ."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/OpenAIError"}
+    AnthropicUnsupported:
+      description: "Payload/capability/đích hoặc cấu hình không được hỗ trợ."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/MessagesError"}
+    Limited:
+      description: "Giới hạn pilot/dịch vụ hoặc giới hạn upstream. Header chỉ rõ nguồn."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+        X-RateLimit-Source: {"$ref": "#/components/headers/Source"}
+        Retry-After:
+          schema:
+            type: "integer"
+            minimum: 0
+          description: "Số giây chờ nếu đã xác định."
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/Error"}
+      x-error-codes: ["pilot_limit", "service_limit", "upstream_rate_limit"]
+    OpenAILimited:
+      description: "Giới hạn pilot/dịch vụ hoặc giới hạn upstream. Header chỉ rõ nguồn."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+        X-RateLimit-Source: {"$ref": "#/components/headers/Source"}
+        Retry-After:
+          schema:
+            type: "integer"
+            minimum: 0
+          description: "Số giây chờ nếu đã xác định."
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/OpenAIError"}
+    AnthropicLimited:
+      description: "Giới hạn pilot/dịch vụ hoặc giới hạn upstream. Header chỉ rõ nguồn."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+        X-RateLimit-Source: {"$ref": "#/components/headers/Source"}
+        Retry-After:
+          schema:
+            type: "integer"
+            minimum: 0
+          description: "Số giây chờ nếu đã xác định."
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/MessagesError"}
+    Upstream:
+      description: "Provider/đường truyền trả lỗi sau dispatch. Nội dung nhạy cảm đã lọc."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/Error"}
+      x-error-codes: ["upstream_error"]
+    OpenAIUpstream:
+      description: "Provider/đường truyền trả lỗi sau dispatch. Nội dung nhạy cảm đã lọc."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/OpenAIError"}
+    AnthropicUpstream:
+      description: "Provider/đường truyền trả lỗi sau dispatch. Nội dung nhạy cảm đã lọc."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/MessagesError"}
+    Unavailable:
+      description: "Dịch vụ, KMS hoặc đích phù hợp chưa sẵn sàng."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/Error"}
+      x-error-codes: ["temporarily_unavailable", "journal_pending", "no_route"]
+    OpenAIUnavailable:
+      description: "Dịch vụ, KMS hoặc đích phù hợp chưa sẵn sàng."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/OpenAIError"}
+    AnthropicUnavailable:
+      description: "Dịch vụ, KMS hoặc đích phù hợp chưa sẵn sàng."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/MessagesError"}
+    Timeout:
+      description: "Đã hết deadline xử lý."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/Error"}
+      x-error-codes: ["deadline_exceeded"]
+    OpenAITimeout:
+      description: "Đã hết deadline xử lý."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/OpenAIError"}
+    AnthropicTimeout:
+      description: "Đã hết deadline xử lý."
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/MessagesError"}
+    PendingBarrier:
+      description: >-
+        Đã chặn tác động nhạy cảm nhưng chưa xác nhận journal hoặc xóa xong credential. Khi không thể lưu ý
+        định, trả temporarily_unavailable. Không khôi phục quyền trong khi retry.
+      headers:
+        X-Request-Id: {"$ref": "#/components/headers/RequestId"}
+        Cache-Control: {"$ref": "#/components/headers/NoStore"}
+      content:
+        application/json:
+          schema: {"$ref": "#/components/schemas/Error"}
+      x-error-codes: ["journal_pending", "temporarily_unavailable"]
+  schemas:
+    Interface:
+      type: "string"
+      enum: ["chat", "messages", "responses"]
+    Provider:
+      type: "string"
+      enum: ["openai", "gemini", "anthropic", "custom-openai"]
+    Session:
+      type: "object"
+      additionalProperties: false
+      required: ["ownerId", "tenantId", "csrfToken"]
+      properties:
+        ownerId:
+          type: "string"
+          format: "uuid"
+        tenantId:
+          type: "string"
+          format: "uuid"
+        csrfToken:
+          type: "string"
+          minLength: 1
+      description: "Token CSRF gắn với phiên owner hiện hành."
+    OwnerSessionCreated:
+      type: "object"
+      additionalProperties: false
+      required: ["status"]
+      properties:
+        status:
+          type: "string"
+          const: "authenticated"
+    RecoveryRequest:
+      type: "object"
+      additionalProperties: false
+      required: ["email"]
+      properties:
+        email:
+          type: "string"
+          format: "email"
+    RecoveryProof:
+      type: "object"
+      additionalProperties: false
+      required: ["proof"]
+      properties:
+        proof:
+          type: "string"
+          minLength: 1
+          writeOnly: true
+    CloseAccount:
+      type: "object"
+      additionalProperties: false
+      required: ["confirm"]
+      properties:
+        confirm:
+          type: "string"
+          const: "CLOSE"
+    CloseReceipt:
+      type: "object"
+      additionalProperties: false
+      required: ["state"]
+      properties:
+        state:
+          type: "string"
+          const: "closing"
+    Revision:
+      type: "object"
+      additionalProperties: false
+      required: ["revision"]
+      properties:
+        revision:
+          type: "integer"
+          minimum: 1
+    ProviderOption:
+      type: "object"
+      additionalProperties: false
+      required: ["provider", "authMethod", "interfaces", "warningVersion", "warning"]
+      properties:
+        provider: {"$ref": "#/components/schemas/Provider"}
+        authMethod:
+          type: "string"
+          enum: ["api_key", "oauth"]
+        interfaces:
+          type: "array"
+          items: {"$ref": "#/components/schemas/Interface"}
+        warningVersion:
+          anyOf:
+            - {type: "string"}
+            - {type: "null"}
+        warning:
+          anyOf:
+            - {type: "string"}
+            - {type: "null"}
+      description: "Một phương thức thực sự được mở. OAuth đòi hỏi văn bản và phiên bản cảnh báo trước khi owner đồng ý."
+    ProviderOptions:
+      type: "object"
+      additionalProperties: false
+      required: ["data"]
+      properties:
+        data:
+          type: "array"
+          items: {"$ref": "#/components/schemas/ProviderOption"}
+    ConnectionCreate:
+      type: "object"
+      additionalProperties: false
+      required: ["provider", "authMethod", "name", "apiKey"]
+      properties:
+        provider:
+          type: "string"
+          enum: ["openai", "anthropic", "gemini"]
+        authMethod: {const: "api_key"}
+        name: {type: "string", minLength: 1, maxLength: 128}
+        apiKey: {type: "string", minLength: 1, writeOnly: true}
+      description: "Contract mở pilot. OAuth upstream và base URL do owner nhập bị tắt."
+    Connection:
+      type: "object"
+      additionalProperties: false
+      required: ["id", "name", "provider", "authMethod", "status", "revision", "activeRevision", "baseUrl", "needsReconnect", "createdAt", "candidateStatus", "revocationReason"]
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        name:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        provider: {"$ref": "#/components/schemas/Provider"}
+        authMethod:
+          type: "string"
+          enum: ["api_key", "oauth"]
+        status:
+          type: "string"
+          enum: ["pending", "tested", "active", "cooldown", "revoked"]
+        revision:
+          type: "integer"
+          minimum: 1
+        revocationReason:
+          enum: [null, owner_revoked, method_disabled]
+          description: "Lý do an toàn hiển thị cho owner khi connection revoked."
+        activeRevision:
+          anyOf:
+            - type: "integer"
+              minimum: 1
+            - {type: "null"}
+        baseUrl:
+          anyOf:
+            - type: "string"
+              format: "uri"
+            - {type: "null"}
+        needsReconnect: {type: "boolean"}
+        createdAt:
+          type: "string"
+          format: "date-time"
+        candidateStatus:
+          anyOf:
+            - type: "string"
+              enum: ["pending", "tested"]
+            - {type: "null"}
+      description: >-
+        revision là phiên bản cấu hình đang thao tác. activeRevision chỉ tới bản đã kích hoạt. URL chỉ hiển thị
+        origin/path đã lọc, cấm userinfo, query và fragment. candidateStatus phản ánh bản chờ khi activeRevision
+        vẫn được dùng.
+    CredentialReplace:
+      type: "object"
+      additionalProperties: false
+      required: ["revision", "apiKey"]
+      properties:
+        revision:
+          type: "integer"
+          minimum: 1
+        apiKey:
+          type: "string"
+          minLength: 1
+          writeOnly: true
+      description: "Thay API key cho provider mở pilot. Bản mới cần test lại."
+    OAuthStart:
+      type: "object"
+      additionalProperties: false
+      required: ["revision", "acceptedWarningVersion"]
+      properties:
+        revision:
+          type: "integer"
+          minimum: 1
+        acceptedWarningVersion:
+          type: "string"
+          minLength: 1
+    AuthorizeUrl:
+      type: "object"
+      additionalProperties: false
+      required: ["authorizationUrl"]
+      properties:
+        authorizationUrl:
+          type: "string"
+          format: "uri"
+      description: "URL cho trình duyệt điều hướng đến authorization endpoint đã duyệt. Xuất hiện một lần, thời hạn ngắn."
+    RouteTarget:
+      type: "object"
+      additionalProperties: false
+      required: ["connectionId", "model"]
+      properties:
+        connectionId:
+          type: "string"
+          format: "uuid"
+        model:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+    AliasConfig:
+      type: "object"
+      additionalProperties: false
+      required: ["name", "interface", "primary", "crossProviderFallback", "fallbacks"]
+      properties:
+        name:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        interface: {"$ref": "#/components/schemas/Interface"}
+        primary: {"$ref": "#/components/schemas/RouteTarget"}
+        crossProviderFallback: {type: "boolean"}
+        fallbacks:
+          type: "array"
+          items: {"$ref": "#/components/schemas/RouteTarget"}
+          uniqueItems: true
+      description: >-
+        fallbacks theo thứ tự. Khi tắt fallback thì danh sách trống. Chỉ Chat cho phép fallback chéo OpenAI ↔
+        Gemini, bật rõ ràng từng alias. Server xác minh mọi tham chiếu/phiên bản trong tenant.
+    AliasUpdate:
+      type: "object"
+      additionalProperties: false
+      required: ["name", "interface", "primary", "crossProviderFallback", "fallbacks", "revision"]
+      properties:
+        name:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        interface: {"$ref": "#/components/schemas/Interface"}
+        primary: {"$ref": "#/components/schemas/RouteTarget"}
+        crossProviderFallback: {type: "boolean"}
+        fallbacks:
+          type: "array"
+          items: {"$ref": "#/components/schemas/RouteTarget"}
+          uniqueItems: true
+        revision:
+          type: "integer"
+          minimum: 1
+    Alias:
+      type: "object"
+      additionalProperties: false
+      required: ["id", "name", "interface", "primary", "crossProviderFallback", "fallbacks", "revision", "policyState"]
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        name:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        interface: {"$ref": "#/components/schemas/Interface"}
+        primary: {"$ref": "#/components/schemas/RouteTarget"}
+        crossProviderFallback: {type: "boolean"}
+        fallbacks:
+          type: "array"
+          items: {"$ref": "#/components/schemas/RouteTarget"}
+          uniqueItems: true
+        revision:
+          type: "integer"
+          minimum: 1
+        policyState: {"$ref": "#/components/schemas/PolicyState"}
+    PolicyState:
+      type: "string"
+      enum: ["current", "review_required"]
+      description: "review_required chỉ hiển thị cho owner và chặn policy cũ sau restore. Cần xác nhận cấu hình hợp lệ."
+    ModelGrant:
+      type: "object"
+      additionalProperties: false
+      required: ["model", "interface"]
+      properties:
+        model:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        interface: {"$ref": "#/components/schemas/Interface"}
+      description: >-
+        Tên model hoặc alias công bố trong tenant và giao diện tương ứng. Server xác thực trước lưu. Khi lưu
+        quyền, resolve tới bộ (tenant_id, key_id, catalog_id, interface). Cùng catalog ID có thể có quyền
+        riêng cho các giao diện. Alias bị xóa rồi dùng lại tên không nhận quyền của ID cũ.
+    KeyCreate:
+      type: "object"
+      additionalProperties: false
+      required: ["name", "allowlist"]
+      properties:
+        name:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        allowlist:
+          type: "array"
+          minItems: 1
+          items: {"$ref": "#/components/schemas/ModelGrant"}
+          uniqueItems: true
+    KeyUpdate:
+      type: "object"
+      additionalProperties: false
+      required: ["revision", "allowlist"]
+      properties:
+        revision:
+          type: "integer"
+          minimum: 1
+        allowlist:
+          type: "array"
+          minItems: 1
+          items: {"$ref": "#/components/schemas/ModelGrant"}
+          uniqueItems: true
+    Key:
+      type: "object"
+      additionalProperties: false
+      required: ["id", "name", "maskedKey", "state", "allowlist", "revision", "createdAt", "policyState"]
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        name:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        maskedKey:
+          type: "string"
+          minLength: 1
+        state:
+          type: "string"
+          enum: ["active", "revoked"]
+        policyState: {"$ref": "#/components/schemas/PolicyState"}
+        allowlist:
+          type: "array"
+          minItems: 0
+          items: {"$ref": "#/components/schemas/ModelGrant"}
+          uniqueItems: true
+        revision:
+          type: "integer"
+          minimum: 1
+        createdAt:
+          type: "string"
+          format: "date-time"
+    IssuedKey:
+      type: "object"
+      additionalProperties: false
+      required: ["key", "secret"]
+      properties:
+        key: {"$ref": "#/components/schemas/Key"}
+        secret:
+          type: "string"
+          readOnly: true
+          description: "Giá trị đầy đủ duy nhất tại response cấp đầu tiên. Không ghi log hoặc lưu để replay."
+    LimitUsage:
+      type: "object"
+      additionalProperties: false
+      required: ["used", "limit"]
+      properties:
+        used:
+          type: "integer"
+          minimum: 0
+        limit:
+          type: "integer"
+          minimum: 0
+    Entitlements:
+      type: "object"
+      additionalProperties: false
+      required: ["keys", "connections"]
+      properties:
+        keys: {"$ref": "#/components/schemas/LimitUsage"}
+        connections: {"$ref": "#/components/schemas/LimitUsage"}
+    DashboardModel:
+      type: "object"
+      additionalProperties: false
+      required: ["id", "interfaces"]
+      properties:
+        id:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        interfaces:
+          type: "array"
+          minItems: 1
+          items: {"$ref": "#/components/schemas/Interface"}
+    PublicModel:
+      type: "object"
+      additionalProperties: false
+      required: ["id", "object", "created", "owned_by"]
+      properties:
+        id:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        object:
+          type: "string"
+          const: "model"
+        created:
+          type: "integer"
+          minimum: 0
+        owned_by: {type: "string"}
+      description: "created là Unix time giây của định nghĩa catalog, owned_by là nhãn công khai, không phải định danh owner."
+    PublicModels:
+      type: "object"
+      additionalProperties: false
+      required: ["object", "data"]
+      properties:
+        object:
+          type: "string"
+          const: "list"
+        data:
+          type: "array"
+          items: {"$ref": "#/components/schemas/PublicModel"}
+    TokenDimension:
+      description: "Số token cho một chiều. Khi chưa xác định, trả null. Phép ước tính có phiên bản để truy nguyên."
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [source, value]
+          properties:
+            source: {const: exact}
+            value: {type: integer, minimum: 0}
+        - type: object
+          additionalProperties: false
+          required: [source, value, methodVersion]
+          properties:
+            source: {const: estimated}
+            value: {type: integer, minimum: 0}
+            methodVersion: {type: string, minLength: 1}
+        - type: object
+          additionalProperties: false
+          required: [source, value]
+          properties:
+            source: {const: unknown}
+            value: {type: "null"}
+    TokenSummary:
+      type: object
+      additionalProperties: false
+      required: [exactTokens, estimatedTokens, unknownAttempts]
+      properties:
+        exactTokens: {type: integer, minimum: 0}
+        estimatedTokens: {type: integer, minimum: 0}
+        unknownAttempts: {type: integer, minimum: 0}
+      description: "Cộng riêng phần exact và estimated cho chiều đang xét. unknownAttempts cho biết số attempt thiếu căn cứ ở chiều đó."
+    CurrencyEstimate:
+      type: object
+      additionalProperties: false
+      required: [currency, estimatedAmount, pricedAttempts]
+      properties:
+        currency: {type: string, pattern: '^[A-Z]{3}$'}
+        estimatedAmount: {type: string, pattern: '^[0-9]+([.][0-9]+)?$'}
+        pricedAttempts: {type: integer, minimum: 1}
+      description: "Tổng phần có thể định giá bằng cùng currency theo phiên bản giá của từng attempt. Mỗi currency chỉ xuất hiện một lần trong một nhóm."
+    Meter:
+      type: "object"
+      additionalProperties: false
+      required: ["input", "output", "total"]
+      properties:
+        input: {"$ref": "#/components/schemas/TokenDimension"}
+        output: {"$ref": "#/components/schemas/TokenDimension"}
+        total: {"$ref": "#/components/schemas/TokenDimension"}
+      description: >-
+        Nguồn mỗi chiều độc lập, gồm tổng nếu có. Thiếu input/output không biến thành 0 hoặc exact; phiên bản
+        phương pháp bắt buộc khi estimated.
+    Estimate:
+      type: "object"
+      additionalProperties: false
+      required: ["amount", "currency", "priceVersion", "priceSource"]
+      properties:
+        amount:
+          type: "string"
+          pattern: "^[0-9]+([.][0-9]+)?$"
+        currency:
+          type: "string"
+          pattern: "^[A-Z]{3}$"
+        priceVersion:
+          type: "string"
+          minLength: 1
+        priceSource:
+          type: "string"
+          minLength: 1
+      description: "Chi phí upstream ước tính, tính ở server, nguồn và phiên bản giá tại thời điểm dispatch."
+    Attempt:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "id"
+        - "requestId"
+        - "sequence"
+        - "provider"
+        - "model"
+        - "connectionId"
+        - "connectionRevision"
+        - "status"
+        - "dispatchEvidence"
+        - "preparedAt"
+        - "dispatchedAt"
+        - "finishedAt"
+        - "latencyMs"
+        - "usage"
+        - "estimatedCost"
+        - "errorCode"
+        - "retryReason"
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        requestId:
+          type: "string"
+          format: "uuid"
+        sequence:
+          type: "integer"
+          minimum: 1
+        provider: {"$ref": "#/components/schemas/Provider"}
+        model:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        connectionId:
+          type: "string"
+          format: "uuid"
+        connectionRevision:
+          type: "integer"
+          minimum: 1
+        status:
+          type: "string"
+          enum: ["prepared", "not_sent", "in_progress", "succeeded", "failed", "cancelled", "dispatch_unknown", "interrupted"]
+        dispatchEvidence:
+          type: "string"
+          enum: ["prepared", "not_sent", "confirmed", "dispatch_unknown"]
+        preparedAt:
+          type: "string"
+          format: "date-time"
+        dispatchedAt:
+          anyOf:
+            - type: "string"
+              format: "date-time"
+            - {type: "null"}
+        finishedAt:
+          anyOf:
+            - type: "string"
+              format: "date-time"
+            - {type: "null"}
+        latencyMs:
+          anyOf:
+            - type: "integer"
+              minimum: 0
+            - {type: "null"}
+        usage: {"$ref": "#/components/schemas/Meter"}
+        estimatedCost:
+          anyOf:
+            - {"$ref": "#/components/schemas/Estimate"}
+            - {type: "null"}
+        errorCode:
+          anyOf:
+            - {type: "string"}
+            - {type: "null"}
+        retryReason:
+          anyOf:
+            - {type: "string"}
+            - {type: "null"}
+      description: >-
+        Mỗi ý định đã ghi bền có một ID. prepared chưa chứng minh đã gửi. not_sent bị chặn trước I/O,
+        dispatch_unknown khi crash chưa rõ đã gửi. Timeout/hủy sau dispatch không chứng minh upstream chưa tính
+        phí.
+      oneOf:
+        - properties:
+            status: {const: "prepared"}
+            dispatchEvidence: {const: "prepared"}
+        - properties:
+            status: {const: "not_sent"}
+            dispatchEvidence: {const: "not_sent"}
+        - properties:
+            status: {const: "dispatch_unknown"}
+            dispatchEvidence: {const: "dispatch_unknown"}
+        - properties:
+            status: {enum: ["in_progress", "succeeded", "failed", "cancelled", "interrupted"]}
+            dispatchEvidence: {const: "confirmed"}
+    UsageRequest:
+      type: "object"
+      additionalProperties: false
+      required: ["id", "startedAt", "interface", "requestedModel", "maskedKey", "status", "latencyMs", "attemptCount", "confirmedDispatches", "unknownDispatches"]
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        startedAt:
+          type: "string"
+          format: "date-time"
+        interface: {"$ref": "#/components/schemas/Interface"}
+        requestedModel:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        maskedKey:
+          type: "string"
+          minLength: 1
+        status:
+          type: "string"
+          enum: ["open", "succeeded", "failed", "cancelled", "interrupted"]
+        latencyMs:
+          anyOf:
+            - type: "integer"
+              minimum: 0
+            - {type: "null"}
+        attemptCount:
+          type: "integer"
+          minimum: 0
+        confirmedDispatches:
+          type: "integer"
+          minimum: 0
+        unknownDispatches:
+          type: "integer"
+          minimum: 0
+      description: >-
+        attemptCount là số ID attempt dự kiến, kể cả not_sent; hai số dispatch phân biệt đã xác nhận và chưa rõ.
+        Request từ chối trước gửi có thể có 0 lần gửi.
+    RequestDetail:
+      type: "object"
+      additionalProperties: false
+      required: ["request", "attempts"]
+      properties:
+        request: {"$ref": "#/components/schemas/UsageRequest"}
+        attempts:
+          type: "array"
+          items: {"$ref": "#/components/schemas/Attempt"}
+    UsageGroup:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "bucket"
+        - "logicalRequests"
+        - "confirmedDispatches"
+        - "unknownDispatches"
+        - "inputTokens"
+        - "outputTokens"
+        - "totalTokens"
+        - "costsByCurrency"
+        - "unpricedAttempts"
+      properties:
+        bucket: {type: "string"}
+        logicalRequests:
+          type: "integer"
+          minimum: 0
+        confirmedDispatches:
+          type: "integer"
+          minimum: 0
+        unknownDispatches:
+          type: "integer"
+          minimum: 0
+        inputTokens: {"$ref": "#/components/schemas/TokenSummary"}
+        outputTokens: {"$ref": "#/components/schemas/TokenSummary"}
+        totalTokens: {"$ref": "#/components/schemas/TokenSummary"}
+        costsByCurrency:
+          type: "array"
+          items: {"$ref": "#/components/schemas/CurrencyEstimate"}
+        unpricedAttempts:
+          type: "integer"
+          minimum: 0
+      description: >-
+        logicalRequests đếm request ID phân biệt trong nhóm; một request fallback có thể thuộc nhiều nhóm
+        provider/model. Loại not_sent khỏi dispatch và usage. unknownDispatches được báo riêng kể cả khi chưa có
+        token.
+    Deletion:
+      type: "object"
+      additionalProperties: false
+      required: ["id", "cutoff", "state"]
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        cutoff:
+          type: "string"
+          format: "date-time"
+        state:
+          type: "string"
+          enum: ["pending", "journal_pending", "running", "failed", "completed"]
+      description: >-
+        Server cố định cutoff và thế hệ usage trong giao dịch. Khi timestamp bằng cutoff, dùng thế hệ admission
+        để giữ request mới. Bản dẫn xuất và callback tuân cùng ranh giới. journal_pending chờ xác nhận marker
+        ngoài miền restore. Retry giữ nguyên cutoff.
+    Unready:
+      type: "object"
+      additionalProperties: false
+      required: ["status"]
+      properties:
+        status:
+          type: "string"
+          const: "not_ready"
+    ConnectionsPage:
+      type: "object"
+      additionalProperties: false
+      required: ["data", "nextCursor"]
+      properties:
+        data:
+          type: "array"
+          items: {"$ref": "#/components/schemas/Connection"}
+        nextCursor:
+          anyOf:
+            - {type: "string"}
+            - {type: "null"}
+    AliasesPage:
+      type: "object"
+      additionalProperties: false
+      required: ["data", "nextCursor"]
+      properties:
+        data:
+          type: "array"
+          items: {"$ref": "#/components/schemas/Alias"}
+        nextCursor:
+          anyOf:
+            - {type: "string"}
+            - {type: "null"}
+    KeysPage:
+      type: "object"
+      additionalProperties: false
+      required: ["data", "nextCursor"]
+      properties:
+        data:
+          type: "array"
+          items: {"$ref": "#/components/schemas/Key"}
+        nextCursor:
+          anyOf:
+            - {type: "string"}
+            - {type: "null"}
+    CatalogPage:
+      type: "object"
+      additionalProperties: false
+      required: ["data", "nextCursor"]
+      properties:
+        data:
+          type: "array"
+          items: {"$ref": "#/components/schemas/DashboardModel"}
+        nextCursor:
+          anyOf:
+            - {type: "string"}
+            - {type: "null"}
+    UsagePage:
+      type: "object"
+      additionalProperties: false
+      required: ["data", "nextCursor"]
+      properties:
+        data:
+          type: "array"
+          items: {"$ref": "#/components/schemas/UsageRequest"}
+        nextCursor:
+          anyOf:
+            - {type: "string"}
+            - {type: "null"}
+    SummaryPage:
+      type: "object"
+      additionalProperties: false
+      required: ["data", "nextCursor"]
+      properties:
+        data:
+          type: "array"
+          items: {"$ref": "#/components/schemas/UsageGroup"}
+        nextCursor:
+          anyOf:
+            - {type: "string"}
+            - {type: "null"}
+    Error:
+      type: "object"
+      additionalProperties: false
+      required: ["code", "message", "requestId"]
+      properties:
+        code:
+          type: "string"
+          minLength: 1
+        message: {type: "string"}
+        requestId:
+          type: "string"
+          format: "uuid"
+      description: >-
+        Mã ổn định phục vụ client/i18n, thông điệp an toàn. Không echo input, header, credential hay nội dung
+        upstream.
+    KeyAlreadyIssued:
+      type: "object"
+      additionalProperties: false
+      required: ["code", "message", "requestId", "keyId", "maskedKey"]
+      properties:
+        code: {const: "key_already_issued"}
+        message: {type: "string"}
+        requestId: {type: "string", format: "uuid"}
+        keyId: {type: "string", format: "uuid"}
+        maskedKey: {type: "string", minLength: 1}
+    OpenAIError:
+      type: "object"
+      additionalProperties: false
+      required: ["error"]
+      properties:
+        error:
+          type: "object"
+          additionalProperties: false
+          required: ["message", "type", "code"]
+          properties:
+            message: {type: "string"}
+            type:
+              type: "string"
+              minLength: 1
+            code:
+              type: "string"
+              minLength: 1
+            param:
+              anyOf:
+                - {type: "string"}
+                - {type: "null"}
+    MessagesError:
+      type: "object"
+      additionalProperties: false
+      required: ["type", "error"]
+      properties:
+        type:
+          type: "string"
+          const: "error"
+        error:
+          type: "object"
+          additionalProperties: false
+          required: ["type", "message"]
+          properties:
+            type:
+              type: "string"
+              minLength: 1
+            message: {type: "string"}
+        request_id: {type: "string"}
+    ChatTool:
+      type: "object"
+      additionalProperties: false
+      required: ["type", "function"]
+      properties:
+        type:
+          type: "string"
+          const: "function"
+        function:
+          type: "object"
+          additionalProperties: false
+          required: ["name", "parameters"]
+          properties:
+            name:
+              type: "string"
+              pattern: "^[a-zA-Z0-9_-]+$"
+            description: {type: "string"}
+            parameters:
+              type: "object"
+              additionalProperties: true
+              description: "JSON Schema mô tả đối số hàm."
+    ChatCall:
+      type: "object"
+      additionalProperties: false
+      required: ["id", "type", "function"]
+      properties:
+        id:
+          type: "string"
+          minLength: 1
+        type:
+          type: "string"
+          const: "function"
+        function:
+          type: "object"
+          additionalProperties: false
+          required: ["name", "arguments"]
+          properties:
+            name:
+              type: "string"
+              pattern: "^[a-zA-Z0-9_-]+$"
+            arguments: {type: "string"}
+    ChatInputMessage:
+      oneOf:
+        - type: "object"
+          additionalProperties: false
+          required: ["role", "content"]
+          properties:
+            role:
+              type: "string"
+              enum: ["system", "developer", "user"]
+            content: {type: "string"}
+        - type: "object"
+          additionalProperties: false
+          required: ["role", "content"]
+          properties:
+            role:
+              type: "string"
+              const: "assistant"
+            content: {type: "string"}
+        - type: "object"
+          additionalProperties: false
+          required: ["role", "tool_calls"]
+          properties:
+            role:
+              type: "string"
+              const: "assistant"
+            content:
+              anyOf:
+                - {type: "string"}
+                - {type: "null"}
+            tool_calls:
+              type: "array"
+              minItems: 1
+              items: {"$ref": "#/components/schemas/ChatCall"}
+        - type: "object"
+          additionalProperties: false
+          required: ["role", "tool_call_id", "content"]
+          properties:
+            role:
+              type: "string"
+              const: "tool"
+            tool_call_id:
+              type: "string"
+              minLength: 1
+            content: {type: "string"}
+    ChatRequest:
+      type: "object"
+      additionalProperties: false
+      required: ["model", "messages"]
+      properties:
+        model:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        stream: {type: "boolean"}
+        temperature:
+          type: "number"
+        top_p:
+          type: "number"
+          minimum: 0
+          maximum: 1
+        messages:
+          type: "array"
+          minItems: 1
+          items: {"$ref": "#/components/schemas/ChatInputMessage"}
+        max_tokens:
+          type: "integer"
+          minimum: 1
+        max_completion_tokens:
+          type: "integer"
+          minimum: 1
+        stop:
+          oneOf:
+            - {type: "string"}
+            - type: "array"
+              minItems: 1
+              items: {type: "string"}
+        tools:
+          type: "array"
+          minItems: 1
+          items: {"$ref": "#/components/schemas/ChatTool"}
+        tool_choice:
+          oneOf:
+            - type: "string"
+              enum: ["none", "auto", "required"]
+            - type: "object"
+              additionalProperties: false
+              required: ["type", "function"]
+              properties:
+                type:
+                  type: "string"
+                  const: "function"
+                function:
+                  type: "object"
+                  additionalProperties: false
+                  required: ["name"]
+                  properties:
+                    name:
+                      type: "string"
+                      pattern: "^[a-zA-Z0-9_-]+$"
+        stream_options:
+          type: "object"
+          additionalProperties: false
+          required: ["include_usage"]
+          properties:
+            include_usage: {type: "boolean"}
+      description: >-
+        Chỉ một trong max_tokens/max_completion_tokens. Kiểm tra tương thích model trước dispatch.
+        stream_options cần stream=true.
+      not:
+        required: ["max_tokens", "max_completion_tokens"]
+      dependentSchemas:
+        stream_options:
+          properties:
+            stream:
+              const: true
+          required: ["stream"]
+    ChatUsage:
+      type: "object"
+      additionalProperties: false
+      required: ["prompt_tokens", "completion_tokens", "total_tokens"]
+      properties:
+        prompt_tokens:
+          type: "integer"
+          minimum: 0
+        completion_tokens:
+          type: "integer"
+          minimum: 0
+        total_tokens:
+          type: "integer"
+          minimum: 0
+    ChatResponse:
+      type: "object"
+      additionalProperties: false
+      required: ["id", "object", "created", "model", "choices"]
+      properties:
+        id:
+          type: "string"
+          minLength: 1
+        object:
+          type: "string"
+          const: "chat.completion"
+        created:
+          type: "integer"
+          minimum: 0
+        model:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        choices:
+          type: "array"
+          minItems: 1
+          items:
+            type: "object"
+            additionalProperties: false
+            required: ["index", "message", "finish_reason"]
+            properties:
+              index:
+                type: "integer"
+                minimum: 0
+              message:
+                type: "object"
+                additionalProperties: false
+                required: ["role", "content"]
+                properties:
+                  role:
+                    type: "string"
+                    const: "assistant"
+                  content:
+                    anyOf:
+                      - {type: "string"}
+                      - {type: "null"}
+                  tool_calls:
+                    type: "array"
+                    items: {"$ref": "#/components/schemas/ChatCall"}
+              finish_reason:
+                type: "string"
+                minLength: 1
+        usage: {"$ref": "#/components/schemas/ChatUsage"}
+    AnthropicTool:
+      type: "object"
+      additionalProperties: false
+      required: ["name", "input_schema"]
+      properties:
+        name:
+          type: "string"
+          pattern: "^[a-zA-Z0-9_-]+$"
+        description: {type: "string"}
+        input_schema:
+          type: "object"
+          additionalProperties: true
+          description: "JSON Schema mô tả đối số hàm."
+    AnthropicMessage:
+      oneOf:
+        - type: "object"
+          additionalProperties: false
+          required: ["role", "content"]
+          properties:
+            role:
+              type: "string"
+              const: "user"
+            content:
+              oneOf:
+                - {type: "string"}
+                - type: "array"
+                  minItems: 1
+                  items:
+                    oneOf:
+                      - type: "object"
+                        additionalProperties: false
+                        required: ["type", "text"]
+                        properties:
+                          type:
+                            type: "string"
+                            const: "text"
+                          text: {type: "string"}
+                      - type: "object"
+                        additionalProperties: false
+                        required: ["type", "tool_use_id", "content"]
+                        properties:
+                          type:
+                            type: "string"
+                            const: "tool_result"
+                          tool_use_id:
+                            type: "string"
+                            minLength: 1
+                          content:
+                            oneOf:
+                              - {type: "string"}
+                              - type: "array"
+                                items:
+                                  type: "object"
+                                  additionalProperties: false
+                                  required: ["type", "text"]
+                                  properties:
+                                    type:
+                                      type: "string"
+                                      const: "text"
+                                    text: {type: "string"}
+                          is_error: {type: "boolean"}
+        - type: "object"
+          additionalProperties: false
+          required: ["role", "content"]
+          properties:
+            role:
+              type: "string"
+              const: "assistant"
+            content:
+              oneOf:
+                - {type: "string"}
+                - type: "array"
+                  minItems: 1
+                  items:
+                    oneOf:
+                      - type: "object"
+                        additionalProperties: false
+                        required: ["type", "text"]
+                        properties:
+                          type:
+                            type: "string"
+                            const: "text"
+                          text: {type: "string"}
+                      - type: "object"
+                        additionalProperties: false
+                        required: ["type", "id", "name", "input"]
+                        properties:
+                          type:
+                            type: "string"
+                            const: "tool_use"
+                          id:
+                            type: "string"
+                            minLength: 1
+                          name:
+                            type: "string"
+                            pattern: "^[a-zA-Z0-9_-]+$"
+                          input:
+                            type: "object"
+                            additionalProperties: true
+    MessagesRequest:
+      type: "object"
+      additionalProperties: false
+      required: ["model", "messages", "max_tokens"]
+      properties:
+        model:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        stream: {type: "boolean"}
+        temperature:
+          type: "number"
+        top_p:
+          type: "number"
+          minimum: 0
+          maximum: 1
+        max_tokens:
+          type: "integer"
+          minimum: 1
+        system:
+          oneOf:
+            - {type: "string"}
+            - type: "array"
+              minItems: 1
+              items:
+                type: "object"
+                additionalProperties: false
+                required: ["type", "text"]
+                properties:
+                  type:
+                    type: "string"
+                    const: "text"
+                  text: {type: "string"}
+        messages:
+          type: "array"
+          minItems: 1
+          items: {"$ref": "#/components/schemas/AnthropicMessage"}
+        stop_sequences:
+          type: "array"
+          items: {type: "string"}
+        tools:
+          type: "array"
+          items: {"$ref": "#/components/schemas/AnthropicTool"}
+        tool_choice:
+          oneOf:
+            - type: "object"
+              additionalProperties: false
+              required: ["type"]
+              properties:
+                type:
+                  type: "string"
+                  enum: ["auto", "any", "none"]
+            - type: "object"
+              additionalProperties: false
+              required: ["type", "name"]
+              properties:
+                type:
+                  type: "string"
+                  const: "tool"
+                name:
+                  type: "string"
+                  pattern: "^[a-zA-Z0-9_-]+$"
+      description: "SSE Messages dùng usage ở message_start và message_delta. system là trường cấp request."
+    NativeUsage:
+      type: "object"
+      additionalProperties: false
+      required: ["input_tokens", "output_tokens"]
+      properties:
+        input_tokens:
+          type: "integer"
+          minimum: 0
+        output_tokens:
+          type: "integer"
+          minimum: 0
+    MessagesResponse:
+      type: "object"
+      additionalProperties: false
+      required: ["id", "type", "role", "content", "model", "stop_reason", "stop_sequence", "usage"]
+      properties:
+        id:
+          type: "string"
+          minLength: 1
+        type:
+          type: "string"
+          const: "message"
+        role:
+          type: "string"
+          const: "assistant"
+        content:
+          type: "array"
+          items:
+            oneOf:
+              - type: "object"
+                additionalProperties: false
+                required: ["type", "text"]
+                properties:
+                  type:
+                    type: "string"
+                    const: "text"
+                  text: {type: "string"}
+              - type: "object"
+                additionalProperties: false
+                required: ["type", "id", "name", "input"]
+                properties:
+                  type:
+                    type: "string"
+                    const: "tool_use"
+                  id:
+                    type: "string"
+                    minLength: 1
+                  name:
+                    type: "string"
+                    pattern: "^[a-zA-Z0-9_-]+$"
+                  input:
+                    type: "object"
+                    additionalProperties: true
+        model:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        stop_reason:
+          anyOf:
+            - {type: "string"}
+            - {type: "null"}
+        stop_sequence:
+          anyOf:
+            - {type: "string"}
+            - {type: "null"}
+        usage: {"$ref": "#/components/schemas/NativeUsage"}
+    ResponsesItem:
+      oneOf:
+        - type: "object"
+          additionalProperties: false
+          required: ["role", "content"]
+          properties:
+            type:
+              type: "string"
+              const: "message"
+            role:
+              type: "string"
+              enum: ["user", "system", "developer", "assistant"]
+            content:
+              oneOf:
+                - {type: "string"}
+                - type: "array"
+                  minItems: 1
+                  items:
+                    type: "object"
+                    additionalProperties: false
+                    required: ["type", "text"]
+                    properties:
+                      type:
+                        type: "string"
+                        const: "input_text"
+                      text: {type: "string"}
+        - type: "object"
+          additionalProperties: false
+          required: ["type", "call_id", "name", "arguments"]
+          properties:
+            type:
+              type: "string"
+              const: "function_call"
+            call_id:
+              type: "string"
+              minLength: 1
+            name:
+              type: "string"
+              pattern: "^[a-zA-Z0-9_-]+$"
+            arguments: {type: "string"}
+            id: {type: "string"}
+            status: {type: "string"}
+        - type: "object"
+          additionalProperties: false
+          required: ["type", "call_id", "output"]
+          properties:
+            type:
+              type: "string"
+              const: "function_call_output"
+            call_id:
+              type: "string"
+              minLength: 1
+            output: {type: "string"}
+    ResponsesTool:
+      type: "object"
+      additionalProperties: false
+      required: ["type", "name", "parameters"]
+      properties:
+        type:
+          type: "string"
+          const: "function"
+        name:
+          type: "string"
+          pattern: "^[a-zA-Z0-9_-]+$"
+        description: {type: "string"}
+        parameters:
+          type: "object"
+          additionalProperties: true
+          description: "JSON Schema mô tả đối số hàm."
+        strict: {type: "boolean"}
+    ResponsesRequest:
+      type: "object"
+      additionalProperties: false
+      required: ["model", "input"]
+      properties:
+        model:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        stream: {type: "boolean"}
+        temperature:
+          type: "number"
+        top_p:
+          type: "number"
+          minimum: 0
+          maximum: 1
+        input:
+          oneOf:
+            - {type: "string"}
+            - type: "array"
+              minItems: 1
+              items: {"$ref": "#/components/schemas/ResponsesItem"}
+        instructions: {type: "string"}
+        max_output_tokens:
+          type: "integer"
+          minimum: 1
+        tools:
+          type: "array"
+          items: {"$ref": "#/components/schemas/ResponsesTool"}
+        tool_choice:
+          oneOf:
+            - type: "string"
+              enum: ["none", "auto", "required"]
+            - type: "object"
+              additionalProperties: false
+              required: ["type", "name"]
+              properties:
+                type:
+                  type: "string"
+                  const: "function"
+                name:
+                  type: "string"
+                  pattern: "^[a-zA-Z0-9_-]+$"
+        store:
+          type: "boolean"
+          const: false
+      description: >-
+        Thiết kế stateless. Client gửi lại ngữ cảnh; store mặc định false. Không nhận previous_response_id. Kiểm
+        chứng các trường CLI gửi trước khi mở.
+    ResponsesOutput:
+      oneOf:
+        - type: "object"
+          additionalProperties: false
+          required: ["id", "type", "role", "status", "content"]
+          properties:
+            id:
+              type: "string"
+              minLength: 1
+            type:
+              type: "string"
+              const: "message"
+            role:
+              type: "string"
+              const: "assistant"
+            status:
+              type: "string"
+              minLength: 1
+            content:
+              type: "array"
+              items:
+                type: "object"
+                additionalProperties: false
+                required: ["type", "text"]
+                properties:
+                  type:
+                    type: "string"
+                    const: "output_text"
+                  text: {type: "string"}
+                  annotations:
+                    type: "array"
+                    items:
+                      type: "object"
+        - type: "object"
+          additionalProperties: false
+          required: ["type", "call_id", "name", "arguments"]
+          properties:
+            type:
+              type: "string"
+              const: "function_call"
+            call_id:
+              type: "string"
+              minLength: 1
+            name:
+              type: "string"
+              pattern: "^[a-zA-Z0-9_-]+$"
+            arguments: {type: "string"}
+            id: {type: "string"}
+            status: {type: "string"}
+    ResponsesResponse:
+      type: "object"
+      additionalProperties: false
+      required: ["id", "object", "created_at", "status", "model", "output", "usage"]
+      properties:
+        id:
+          type: "string"
+          minLength: 1
+        object:
+          type: "string"
+          const: "response"
+        created_at:
+          type: "integer"
+          minimum: 0
+        status:
+          type: "string"
+          enum: ["completed", "incomplete", "failed"]
+        model:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        output:
+          type: "array"
+          items: {"$ref": "#/components/schemas/ResponsesOutput"}
+        usage:
+          anyOf:
+            - type: "object"
+              additionalProperties: false
+              required: ["input_tokens", "output_tokens", "total_tokens"]
+              properties:
+                input_tokens:
+                  type: "integer"
+                  minimum: 0
+                output_tokens:
+                  type: "integer"
+                  minimum: 0
+                total_tokens:
+                  type: "integer"
+                  minimum: 0
+            - {type: "null"}
+        error:
+          anyOf:
+            - type: "object"
+              additionalProperties: false
+              required: ["code", "message"]
+              properties:
+                code:
+                  type: "string"
+                  minLength: 1
+                message: {type: "string"}
+            - {type: "null"}
+        incomplete_details:
+          anyOf:
+            - type: "object"
+              additionalProperties: false
+              required: ["reason"]
+              properties:
+                reason:
+                  type: "string"
+                  minLength: 1
+            - {type: "null"}

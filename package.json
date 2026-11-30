@@ -1,0 +1,30 @@
+{
+  "name": "rouca",
+  "version": "0.0.0",
+  "private": true,
+  "packageManager": "npm@11.12.1",
+  "engines": {
+    "node": ">=24.15.0 <25",
+    "npm": ">=11.12.1 <12"
+  },
+  "scripts": {
+    "check": "npm run format:check && npm run db:validate",
+    "format:check": "prettier --check README.md AGENTS.md docs/development.md .agents/skills/rouca-delivery/SKILL.md compose.yaml package.json package-lock.json prisma.config.ts scripts/verify-migration.mjs tests/fixtures/prisma/prisma.config.ts",
+    "db:validate": "prisma validate",
+    "db:ping": "echo SELECT 1 | prisma db execute --stdin",
+    "db:status": "prisma migrate status",
+    "db:migrate": "prisma migrate dev",
+    "db:deploy": "prisma migrate deploy",
+    "db:smoke": "node scripts/verify-migration.mjs"
+  },
+  "devDependencies": {
+    "dotenv": "18.0.10",
+    "prettier": "3.10.1",
+    "prisma": "7.10.1"
+  },
+  "overrides": {
+    "@prisma/config": {
+      "effect": "3.22.1"
+    }
+  }
+}
