@@ -1,3 +1,212 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
 datasource db {
   provider = "postgresql"
+}
+
+model ServiceState {
+  id              String   @id
+  schemaVersion   Int      @default(1) @map("schema_version")
+  lastJournalSeq  Int      @default(0) @map("last_journal_seq")
+  lastJournalHash String   @default("GENESIS") @map("last_journal_hash")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@map("service_state")
+}
+
+model Tenant {
+  id                 String              @id @default(uuid())
+  ownerId            String              @unique @map("owner_id")
+  githubId           String?             @unique @map("github_id")
+  githubIdHmac       String?             @unique @map("github_id_hmac")
+  recoveryEmail      String?             @map("recovery_email")
+  emailVerifiedAt    DateTime?           @map("email_verified_at")
+  githubCreatedAt    DateTime?           @map("github_created_at")
+  status             String              @default("active")
+  sessionEpoch       Int                 @default(1) @map("session_epoch")
+  policyVersion      Int                 @default(1) @map("policy_version")
+  usageEpoch         Int                 @default(1) @map("usage_epoch")
+  createdAt          DateTime            @default(now()) @map("created_at")
+  updatedAt          DateTime            @updatedAt @map("updated_at")
+  outboxJobs         OutboxJob[]
+  policyScopes       PolicyScope[]
+  restrictionIntents RestrictionIntent[]
+  pilotSlot          PilotSlot?
+  sessions           OwnerSession[]
+  recoveryChallenges RecoveryChallenge[]
+
+  @@map("tenants")
+}
+
+model OutboxJob {
+  id              String    @id @default(uuid())
+  scopeType       String    @map("scope_type")
+  tenantId        String?   @map("tenant_id")
+  jobType         String    @map("job_type")
+  payloadVersion  Int       @map("payload_version")
+  targetType      String    @map("target_type")
+  targetId        String    @map("target_id")
+  expectedVersion Int       @map("expected_version")
+  dedupKey        String    @unique @map("dedup_key")
+  payload         Json
+  status          String    @default("pending")
+  availableAt     DateTime  @default(now()) @map("available_at")
+  deadlineAt      DateTime  @map("deadline_at")
+  attempts        Int       @default(0)
+  maxAttempts     Int       @default(3) @map("max_attempts")
+  leaseOwner      String?   @map("lease_owner")
+  leaseGeneration Int       @default(0) @map("lease_generation")
+  leaseExpiresAt  DateTime? @map("lease_expires_at")
+  lastErrorCode   String?   @map("last_error_code")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+  completedAt     DateTime? @map("completed_at")
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id])
+
+  @@index([status, availableAt])
+  @@index([status, leaseExpiresAt])
+  @@index([tenantId, status])
+  @@map("outbox_jobs")
+}
+
+model PolicyScope {
+  id               String   @id @default(uuid())
+  tenantId         String   @map("tenant_id")
+  objectType       String   @map("object_type")
+  objectId         String   @map("object_id")
+  status           String   @default("active")
+  policyVersion    Int      @default(1) @map("policy_version")
+  minPolicyVersion Int      @default(0) @map("min_policy_version")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@unique([tenantId, objectType, objectId])
+  @@map("policy_scopes")
+}
+
+model RestrictionIntent {
+  id          String   @id @default(uuid())
+  operationId String   @unique @map("operation_id")
+  tenantId    String?  @map("tenant_id")
+  kind        String
+  objectType  String   @map("object_type")
+  objectId    String   @map("object_id")
+  payloadHash String   @map("payload_hash")
+  minVersion  Int      @map("min_version")
+  status      String   @default("pending")
+  journalSeq  Int?     @map("journal_seq")
+  journalHash String?  @map("journal_hash")
+  metadata    Json?
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id])
+
+  @@index([status, createdAt])
+  @@index([tenantId, objectType, objectId, status])
+  @@map("restriction_intents")
+}
+
+model PilotControl {
+  id             String   @id
+  cap            Int      @default(30)
+  allocatedCount Int      @default(0) @map("allocated_count")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  @@map("pilot_control")
+}
+
+model PilotSlot {
+  id           String   @id @default(uuid())
+  slotNumber   Int      @unique @map("slot_number")
+  operationId  String   @unique @map("operation_id")
+  tenantId     String?  @unique @map("tenant_id")
+  githubIdHmac String   @unique @map("github_id_hmac")
+  status       String   @default("pending")
+  journalSeq   Int?     @map("journal_seq")
+  journalHash  String?  @map("journal_hash")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id])
+
+  @@index([status])
+  @@map("pilot_slots")
+}
+
+model OAuthFlow {
+  id               String    @id @default(uuid())
+  stateDigest      String    @unique @map("state_digest")
+  flowCookieDigest String    @map("flow_cookie_digest")
+  purpose          String
+  codeVerifier     String    @map("code_verifier")
+  expiresAt        DateTime  @map("expires_at")
+  consumedAt       DateTime? @map("consumed_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+
+  @@index([expiresAt])
+  @@map("oauth_flows")
+}
+
+model OwnerSession {
+  id          String    @id @default(uuid())
+  tokenDigest String    @unique @map("token_digest")
+  csrfToken   String    @map("csrf_token")
+  tenantId    String    @map("tenant_id")
+  ownerId     String    @map("owner_id")
+  epoch       Int
+  expiresAt   DateTime  @map("expires_at")
+  revokedAt   DateTime? @map("revoked_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId, epoch])
+  @@index([expiresAt])
+  @@map("owner_sessions")
+}
+
+model RecoveryChallenge {
+  id          String    @id @default(uuid())
+  tenantId    String    @map("tenant_id")
+  proofDigest String    @unique @map("proof_digest")
+  keyVersion  Int       @default(1) @map("key_version")
+  emailHash   String    @map("email_hash")
+  status      String    @default("pending")
+  operationId String?   @unique @map("operation_id")
+  expiresAt   DateTime  @map("expires_at")
+  consumedAt  DateTime? @map("consumed_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId, status])
+  @@index([emailHash, createdAt])
+  @@map("recovery_challenges")
+}
+
+model RecoveryEmailQuota {
+  emailHash       String    @id @map("email_hash")
+  lastReservedAt  DateTime? @map("last_reserved_at")
+  windowStart     DateTime  @map("window_start")
+  windowCount     Int       @default(0) @map("window_count")
+  sentLastAt      DateTime? @map("sent_last_at")
+  sentWindowStart DateTime? @map("sent_window_start")
+  sentWindowCount Int       @default(0) @map("sent_window_count")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  @@map("recovery_email_quotas")
+}
+
+model RecoveryIpBucket {
+  ipHash      String   @id @map("ip_hash")
+  windowStart DateTime @map("window_start")
+  count       Int      @default(0)
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("recovery_ip_buckets")
 }

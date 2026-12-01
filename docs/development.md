@@ -39,7 +39,7 @@ npm run check
 npm run db:ping
 ```
 
-Kỳ vọng Docker báo `linux`, `db` báo `healthy` và Prisma chạy được `SELECT 1` trên `rouca_dev`. Trước migration nghiệp vụ, `npm run db:status` trả exit `1` vì DB chưa được Prisma Migrate quản lý. Dùng `docker compose down` để dừng và giữ volume dev. Trên máy Windows đã cài Docker Desktop, dùng `docker desktop start` nếu Docker engine đang tắt.
+Kỳ vọng Docker báo `linux`, `db` báo `healthy` và Prisma chạy được `SELECT 1` trên `rouca_dev`. Sau khi triển khai L1, chạy `npm.cmd run db:deploy` rồi `npm.cmd run journal:init` một lần cho kho local mới, sau đó `npm.cmd run dev` để khởi động một tiến trình NestJS + React/Vite cùng origin trên HTTPS loopback (`https://127.0.0.1:3000`, cert tự ký trong bộ nhớ cho lab khi `ROUCA_HTTPS=true`, kèm worker nền cùng process). Khi chạy lại hoặc restore, giữ kho journal đã công bố. Kho bị thiếu, head bị lỗi hoặc lùi dưới checkpoint làm readiness từ chối. Dùng `Ctrl+C` để dừng app và `docker compose down` để dừng container mà vẫn giữ volume dev. Trên máy Windows đã cài Docker Desktop, dùng `docker desktop start` nếu Docker engine đang tắt.
 
 `.env.example` dùng giá trị công khai cho DB local, chỉ publish trên loopback. Giữ mọi credential thật ngoài repo. `ROUCA_DB_PORT` là cổng host. Khi cổng mặc định đã bận, sửa cả `ROUCA_DB_PORT` và cổng trong `DATABASE_URL` của môi trường local. Biến đã export trong shell được ưu tiên, vì vậy kiểm đúng môi trường bằng tên biến trước khi chạy lệnh kết nối DB.
 
